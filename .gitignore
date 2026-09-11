@@ -12,6 +12,7 @@ backend/venv/
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 nexus-notes_backup.zip
 *.db
 *.mp4

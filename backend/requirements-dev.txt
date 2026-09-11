@@ -1,0 +1,6 @@
+# Test-only dependencies — kept out of requirements.txt so they don't ship
+# in the production Docker image. Run the suite with: python -m pytest tests/
+-r requirements.txt
+pytest
+pytest-asyncio
+httpx
