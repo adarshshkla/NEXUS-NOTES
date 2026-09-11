@@ -6,7 +6,14 @@ import { Loader2 } from 'lucide-react';
 mermaid.initialize({
   startOnLoad: false,
   theme: 'default',
-  securityLevel: 'loose',
+  // 'strict' (mermaid's own default): HTML in labels is encoded and click
+  // handlers are disabled. This renders AI-generated diagrams, and AI output
+  // can be steered by untrusted input (e.g. text inside a PDF imported from
+  // any URL) — under 'loose', a prompt-injected diagram with an HTML label or
+  // a `click ... "javascript:..."` handler would execute in this origin,
+  // where the Firebase auth session lives, since the SVG goes straight into
+  // dangerouslySetInnerHTML below.
+  securityLevel: 'strict',
   fontFamily: 'var(--font-sans)',
   themeVariables: {
     primaryColor: '#eef2ff',

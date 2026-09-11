@@ -166,14 +166,17 @@ def get_note(note_id: str, uid: str = Depends(require_user)):
 @app.post("/api/video-notes/upload")
 async def upload_video_file(file: UploadFile = File(...), uid: str = Depends(require_user)):
     """Receives a video file via browser upload, saves to system temp dir, returns local path."""
+    ext = Path(file.filename or "upload.mp4").suffix or ".mp4"
+    # Use a persistent temp file (not auto-deleted) so the pipeline can read it
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="nexusnotes_upload_")
     try:
-        ext = Path(file.filename).suffix or ".mp4"
-        # Use a persistent temp file (not auto-deleted) so the pipeline can read it
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="nexusnotes_upload_")
         with tmp:
-            shutil.copyfileobj(file.file, tmp)
+            _copy_upload_limited(file.file, tmp, MAX_VIDEO_UPLOAD_BYTES)
         return {"path": tmp.name}
     except Exception as e:
+        # Don't leave a partial (or oversized) upload sitting on disk.
+        try: os.unlink(tmp.name)
+        except Exception: pass
         return {"error": str(e)}
 
 
@@ -422,120 +425,202 @@ def extract_text_from_pdf(pdf_path: str):
         doc.close()
 
 
+# ══════════════════════════════════════════════════════════════════════
+#  Upload / download size limits
+# ══════════════════════════════════════════════════════════════════════
+#
+# Uploads used to be copied (or, for voice notes, read straight into memory)
+# with no cap — one oversized request from any signed-in user could fill the
+# server's disk or RAM. Limits are generous for real use.
+MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024          # textbooks, notes, papers
+MAX_VIDEO_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # matches the frontend's 2 GB check
+MAX_VOICE_UPLOAD_BYTES = 25 * 1024 * 1024        # a voice note is seconds to minutes
+
+
+class UploadTooLarge(Exception):
+    pass
+
+
+def _copy_upload_limited(src, dst, max_bytes: int, chunk_size: int = 1024 * 1024) -> int:
+    """shutil.copyfileobj with a hard size cap."""
+    total = 0
+    while True:
+        chunk = src.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise UploadTooLarge(f"File is larger than the {max_bytes // (1024 * 1024)} MB limit.")
+        dst.write(chunk)
+    return total
+
+
+def _extract_pdf_markdown(pdf_path: str):
+    """pypdfium2's text layer first; Marker OCR fallback for scanned PDFs.
+    (Was duplicated verbatim in both PDF import endpoints.)"""
+    try:
+        return extract_text_from_pdf(pdf_path)
+    except Exception as fast_err:
+        try:
+            converter = get_marker_converter()
+            rendered = converter(pdf_path)
+            from marker.output import text_from_rendered
+            markdown, _, _ = text_from_rendered(rendered)
+            page_count = len(rendered.children) if hasattr(rendered, 'children') else 1
+            return markdown, page_count
+        except Exception as marker_err:
+            raise RuntimeError(f"Fast extraction failed: {fast_err} | Marker OCR failed: {marker_err}")
+
+
+_PDF_IMPORT_FAILED = "Couldn't read that PDF. If it's a scan, try a clearer copy."
+
+
 @app.post("/api/import-pdf")
 async def import_pdf(file: UploadFile = File(...), uid: str = Depends(require_user)):
     """
     Convert an uploaded PDF (textbook, notes, question paper) into structured
     Markdown. Returns markdown ready for the canvas.
     """
+    ext = Path(file.filename or "upload.pdf").suffix or ".pdf"
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="nexus_pdf_")
     try:
-        import tempfile, os
-        # Save upload to temp file
-        ext = Path(file.filename).suffix or ".pdf"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="nexus_pdf_") as tmp:
-            shutil.copyfileobj(file.file, tmp)
-            tmp_path = tmp.name
-
-        try:
-            # 1. Try lightning-fast pypdfium2 first
-            markdown, page_count = extract_text_from_pdf(tmp_path)
-        except Exception as fast_err:
-            # 2. Fallback to heavy layout OCR model conversion if text layer is empty/unavailable
-            try:
-                converter = get_marker_converter()
-                rendered = converter(tmp_path)
-                from marker.output import text_from_rendered
-                markdown, _, _ = text_from_rendered(rendered)
-                page_count = len(rendered.children) if hasattr(rendered, 'children') else 1
-            except Exception as marker_err:
-                raise RuntimeError(f"Fast extraction failed: {fast_err} | Marker OCR failed: {marker_err}")
-        finally:
-            try: os.unlink(tmp_path)
-            except: pass
-
-        title = Path(file.filename).stem.replace("_", " ").replace("-", " ").title()
+        with tmp:
+            _copy_upload_limited(file.file, tmp, MAX_PDF_UPLOAD_BYTES)
+        # Extraction is CPU-heavy and synchronous — off the event loop so one
+        # big PDF doesn't stall every other request on this worker.
+        loop = asyncio.get_event_loop()
+        markdown, page_count = await loop.run_in_executor(None, _extract_pdf_markdown, tmp.name)
+        title = Path(file.filename or "Imported PDF").stem.replace("_", " ").replace("-", " ").title()
         return {"markdown": markdown[:50000], "title": title, "pages": page_count}  # cap at 50k chars
-
-    except Exception as e:
+    except UploadTooLarge as e:
+        return {"error": str(e)}
+    except Exception:
+        # Details go to the server log only — this used to return
+        # traceback.format_exc() to the client, leaking file paths and
+        # library internals.
         import traceback
-        return {"error": str(e), "detail": traceback.format_exc()}
+        traceback.print_exc()
+        return {"error": _PDF_IMPORT_FAILED}
+    finally:
+        try: os.unlink(tmp.name)
+        except Exception: pass
 
 
 class PDFUrlRequest(pBaseModel):
     url: str
     title: str = ""
 
+
+_PDF_FETCH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/pdf,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+class UnsafeURL(ValueError):
+    pass
+
+
+def _assert_public_http_url(url: str) -> None:
+    """Allows only http(s) to a publicly routable address.
+
+    The server fetches whatever URL a user hands it. Without this, a URL
+    like http://127.0.0.1:8000/..., http://10.x.x.x/..., or the cloud
+    metadata address 169.254.169.254 makes this backend reach into its own
+    private network on the requester's behalf (SSRF).
+
+    Residual risk: DNS rebinding — a hostname that resolves publicly here
+    and privately a moment later when requests re-resolves it. Closing that
+    fully needs connection-level IP pinning; out of scope for now.
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise UnsafeURL("URL must start with http:// or https:// and include a host.")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise UnsafeURL("Couldn't resolve that URL's host.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise UnsafeURL("That URL points to a private or internal address, which isn't allowed.")
+
+
+def _get_no_redirect(url: str):
+    import requests
+    try:
+        return requests.get(url, headers=_PDF_FETCH_HEADERS, timeout=30.0, stream=True, allow_redirects=False)
+    except requests.exceptions.SSLError:
+        # Some Indian government hosts (NCERT mirrors among them) serve broken
+        # certificate chains. The original code disabled verification on every
+        # request to keep those imports working; now it's on by default and
+        # only dropped on an actual TLS failure. The SSRF check, redirect
+        # re-validation, and size cap still apply either way.
+        return requests.get(url, headers=_PDF_FETCH_HEADERS, timeout=30.0, stream=True,
+                            allow_redirects=False, verify=False)
+
+
+def _fetch_pdf_safely(url: str, max_bytes: int = MAX_PDF_UPLOAD_BYTES, max_redirects: int = 5) -> bytes:
+    """Download with the SSRF check on every hop — redirects are followed
+    manually so a public URL can't bounce the request to an internal one —
+    and a hard size cap so a huge or endless response can't exhaust memory."""
+    from urllib.parse import urljoin
+
+    current = url
+    for _ in range(max_redirects + 1):
+        _assert_public_http_url(current)
+        resp = _get_no_redirect(current)
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                if not location:
+                    raise UnsafeURL("The server sent a redirect with no destination.")
+                current = urljoin(current, location)
+                continue
+            resp.raise_for_status()
+            declared = resp.headers.get("Content-Length", "")
+            if declared.isdigit() and int(declared) > max_bytes:
+                raise UploadTooLarge(f"PDF is larger than the {max_bytes // (1024 * 1024)} MB limit.")
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise UploadTooLarge(f"PDF is larger than the {max_bytes // (1024 * 1024)} MB limit.")
+            return bytes(buf)
+        finally:
+            resp.close()
+    raise UnsafeURL("Too many redirects.")
+
+
 @app.post("/api/import-pdf-url")
 async def import_pdf_from_url(req: PDFUrlRequest, uid: str = Depends(require_user)):
     """
     Fetch a public PDF by URL (e.g., NCERT) and convert it to structured Markdown.
-    Uses requests (which is extremely compatible and robust on government/gov servers) with a fallback.
     """
-    import tempfile, os, urllib.parse, ssl
+    import urllib.parse
+    import requests
 
     url = req.url.strip()
-    if not url.startswith("http"):
-        return {"error": "Invalid URL. Must start with http:// or https://"}
+    parsed_name = urllib.parse.unquote(url.split("/")[-1].split("?")[0])
+    if Path(parsed_name).suffix.lower() != ".pdf":
+        return {"error": "Only PDF URLs are supported."}
 
+    tmp_path = None
     try:
-        # Detect filename from URL
-        parsed_name = urllib.parse.unquote(url.split("/")[-1].split("?")[0])
-        ext = Path(parsed_name).suffix.lower() or ".pdf"
-        if ext not in (".pdf",):
-            return {"error": "Only PDF URLs are supported."}
-
-        # Create temp file path
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="nexus_ncert_") as tmp:
+        loop = asyncio.get_event_loop()
+        pdf_data = await loop.run_in_executor(None, _fetch_pdf_safely, url)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf", prefix="nexus_ncert_") as tmp:
+            tmp.write(pdf_data)
             tmp_path = tmp.name
-
-        # ── Robust downloader using requests with urllib fallback ──
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "application/pdf,*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Connection": "keep-alive"
-        }
-        
-        pdf_data = None
-        # Try requests library first
-        try:
-            import requests
-            response = requests.get(url, headers=headers, verify=False, timeout=30.0)
-            response.raise_for_status()
-            pdf_data = response.content
-        except Exception as req_err:
-            # Fallback to urllib.request
-            try:
-                import urllib.request
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                urllib_req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(urllib_req, context=ctx, timeout=30.0) as resp:
-                    pdf_data = resp.read()
-            except Exception as url_err:
-                raise RuntimeError(f"Download failed. Requests error: {req_err} | Urllib error: {url_err}")
-
-        with open(tmp_path, "wb") as f:
-            f.write(pdf_data)
-
-        # ── Convert with pypdfium2 (fast) or Marker (slow fallback) ──
-        try:
-            # 1. Try lightning-fast pypdfium2 first
-            markdown, page_count = extract_text_from_pdf(tmp_path)
-        except Exception as fast_err:
-            # 2. Fallback to heavy layout OCR model conversion if text layer is empty/unavailable
-            try:
-                converter = get_marker_converter()
-                rendered = converter(tmp_path)
-                from marker.output import text_from_rendered
-                markdown, _, _ = text_from_rendered(rendered)
-                page_count = len(rendered.children) if hasattr(rendered, 'children') else 1
-            except Exception as marker_err:
-                raise RuntimeError(f"Fast extraction failed: {fast_err} | Marker OCR failed: {marker_err}")
-        finally:
-            try: os.unlink(tmp_path)
-            except: pass
+        markdown, page_count = await loop.run_in_executor(None, _extract_pdf_markdown, tmp_path)
 
         # ── Auto-generate title from URL if not provided ──
         title = req.title.strip()
@@ -544,10 +629,18 @@ async def import_pdf_from_url(req: PDFUrlRequest, uid: str = Depends(require_use
             title = raw.title() if len(raw) > 4 else raw.upper()
 
         return {"markdown": markdown[:50000], "title": title, "pages": page_count}
-
-    except Exception as e:
+    except (UnsafeURL, UploadTooLarge) as e:
+        return {"error": str(e)}
+    except requests.exceptions.RequestException:
+        return {"error": "Couldn't download that PDF — check the link is public and reachable."}
+    except Exception:
         import traceback
-        return {"error": str(e), "detail": traceback.format_exc()}
+        traceback.print_exc()
+        return {"error": _PDF_IMPORT_FAILED}
+    finally:
+        if tmp_path:
+            try: os.unlink(tmp_path)
+            except Exception: pass
 
 
 
@@ -756,7 +849,11 @@ async def vandana_transcribe(file: UploadFile = File(...), language: str = Form(
     from pathlib import Path
     import os
 
-    audio_bytes = await file.read()
+    # Bounded read: one byte past the cap is enough to detect an oversized
+    # upload without pulling all of it into server memory.
+    audio_bytes = await file.read(MAX_VOICE_UPLOAD_BYTES + 1)
+    if len(audio_bytes) > MAX_VOICE_UPLOAD_BYTES:
+        return {"error": f"Recording is too large (max {MAX_VOICE_UPLOAD_BYTES // (1024 * 1024)} MB)."}
     suffix = (Path(file.filename or "audio.webm").suffix or ".webm").lstrip(".")
 
     async def _gemini_fallback():
