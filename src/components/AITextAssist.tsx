@@ -4,6 +4,7 @@ import { Loader2, X, Copy, CheckCheck, RotateCcw, Sparkles } from 'lucide-react'
 import { cn } from '../lib/utils';
 import { API_URL } from '../config';
 import { authFetch } from '../lib/api';
+import { readSSEStream } from '../lib/sse';
 
 // ── Action Definitions ──────────────────────────────────────────────
 const ACTIONS = [
@@ -200,29 +201,23 @@ export const AIAssistDrawer: React.FC<AIAssistDrawerProps> = ({
         signal: controller.signal,
       });
 
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error('No response stream');
-      const decoder = new TextDecoder();
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value);
-        for (const line of chunk.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) { setError(data.error); return; }
-            if (data.chunk) {
-              setResponse(prev => prev + data.chunk);
-              // Auto-scroll
-              if (scrollRef.current) {
-                scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-              }
-            }
-          } catch { /* skip malformed */}
-        }
+      if (!res.ok || !res.body) {
+        throw new Error(res.status === 401 ? 'Your session expired — please sign in again.' : `Server returned ${res.status}`);
       }
+      await readSSEStream(res.body, (data) => {
+        if (data.error) {
+          setError(data.error);
+          controller.abort(); // stop reading; the catch below ignores AbortError
+          return;
+        }
+        if (data.chunk) {
+          setResponse(prev => prev + data.chunk);
+          // Auto-scroll
+          if (scrollRef.current) {
+            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          }
+        }
+      });
     } catch (e: any) {
       if (e.name !== 'AbortError') setError(e.message);
     } finally {

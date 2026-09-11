@@ -5,6 +5,7 @@ import { useNotes } from './NotesContext';
 import { toast } from 'sonner';
 import { API_URL } from '../config';
 import { authFetch } from '../lib/api';
+import { readSSEStream } from '../lib/sse';
 
 // Actions whose full response is meant to be read as prose — these stream
 // live via /api/nexus/stream. Must mirror STREAMABLE_ACTION_INSTRUCTIONS in
@@ -397,30 +398,22 @@ export const NoteProvider: React.FC<{ children: ReactNode, noteId?: string }> = 
             image_base64: dataURL || '',
           }),
         });
-        const reader = res.body?.getReader();
-        if (!reader) throw new Error('No response stream');
-        const decoder = new TextDecoder();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunkText = decoder.decode(value);
-          for (const line of chunkText.split('\n')) {
-            if (!line.startsWith('data: ')) continue;
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.error) {
-                accumulated += (accumulated ? '\n\n' : '') + `### Error\n\n${data.error}`;
-                if (!firstChunkSeen) { firstChunkSeen = true; setIsProcessing(false); }
-                setPanelContent({ type: 'markdown', data: accumulated });
-                continue;
-              }
-              if (data.chunk) {
-                accumulated += data.chunk;
-                if (!firstChunkSeen) { firstChunkSeen = true; setIsProcessing(false); }
-                setPanelContent({ type: 'markdown', data: accumulated });
-              }
-            } catch { /* skip malformed SSE line */ }
+        if (!res.ok || !res.body) {
+          throw new Error(res.status === 401 ? 'Your session expired — please sign in again.' : `Server returned ${res.status}`);
+        }
+        await readSSEStream(res.body, (data) => {
+          if (data.error) {
+            accumulated += (accumulated ? '\n\n' : '') + `### Error\n\n${data.error}`;
+          } else if (data.chunk) {
+            accumulated += data.chunk;
+          } else {
+            return;
           }
+          if (!firstChunkSeen) { firstChunkSeen = true; setIsProcessing(false); }
+          setPanelContent({ type: 'markdown', data: accumulated });
+        });
+        if (!accumulated) {
+          setPanelContent({ type: 'markdown', data: '### No response\n\nNothing came back — please try again.' });
         }
       } catch (err: any) {
         setPanelContent({ type: 'markdown', data: `### Backend Error\n\n${err.message || 'Something went wrong.'}` });
@@ -549,37 +542,28 @@ export const NoteProvider: React.FC<{ children: ReactNode, noteId?: string }> = 
         }),
       });
 
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error('No response stream');
-      const decoder = new TextDecoder();
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value);
-        for (const line of chunk.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) {
-              assistantText += (assistantText ? '\n\n' : '') + `⚠️ ${data.error}`;
-              setChatHistory(prev => {
-                const next = [...prev];
-                next[next.length - 1] = { role: 'assistant', content: assistantText };
-                return next;
-              });
-              continue;
-            }
-            if (data.chunk) {
-              assistantText += data.chunk;
-              setChatHistory(prev => {
-                const next = [...prev];
-                next[next.length - 1] = { role: 'assistant', content: assistantText };
-                return next;
-              });
-            }
-          } catch { /* skip malformed SSE line */ }
+      if (!res.ok || !res.body) {
+        throw new Error(res.status === 401 ? 'Your session expired — please sign in again.' : `Server returned ${res.status}`);
+      }
+      const updateLast = (content: string) => setChatHistory(prev => {
+        const next = [...prev];
+        next[next.length - 1] = { role: 'assistant', content };
+        return next;
+      });
+      await readSSEStream(res.body, (data) => {
+        if (data.error) {
+          assistantText += (assistantText ? '\n\n' : '') + `⚠️ ${data.error}`;
+        } else if (data.chunk) {
+          assistantText += data.chunk;
+        } else {
+          return;
         }
+        updateLast(assistantText);
+      });
+      if (!assistantText) {
+        // An empty stream would otherwise leave the placeholder bubble
+        // showing its typing indicator forever.
+        updateLast('⚠️ No response came back — please try again.');
       }
     } catch (err: any) {
       setChatHistory(prev => {
