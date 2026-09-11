@@ -1,0 +1,32 @@
+node_modules/
+dist/
+build/
+coverage/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+venv/
+backend/venv/
+.venv/
+__pycache__/
+*.pyc
+nexus-notes_backup.zip
+*.db
+*.mp4
+*.mp3
+backend/.env
+firebase-service-account.json
+backend/firebase-service-account.json
+
+# Windows-only bundled ffmpeg (~300MB, GitHub rejects files over 100MB
+# anyway) — backend/Dockerfile installs ffmpeg via apt for the deploy
+# target instead; this stays local-Windows-dev-only.
+backend/bin/
+
+# ChromaDB's own generated runtime data, not source.
+backend/services/chroma_data/
+
+# Stray local test fixture.
+backend/temp_test.pdf

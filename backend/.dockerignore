@@ -1,0 +1,20 @@
+# Windows-only bundled ffmpeg (~300MB) — the image installs ffmpeg via apt instead.
+bin/
+
+# Local Python env / caches — rebuilt in the image via pip install.
+venv/
+__pycache__/
+*.pyc
+
+# Local dev artifacts that shouldn't ship in the image.
+.env
+firebase-service-account.json
+*.db
+*.log
+nexus-notes_backup.zip
+temp_test.pdf
+_check_api_keys.py
+
+# VCS / editor noise.
+.git/
+.gitignore

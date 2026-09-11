@@ -1,0 +1,1229 @@
+"""
+Video-to-Notes Pipeline v5 — GROQ + GEMINI PRO
+================================================
+Speed:  Groq Whisper (2-3s transcription)
+Quality: Gemini 2.5 Pro (best structuring)
+Frames: Duration-based (~1 per 30s + 2 extra, clamped 4-20)
+Diagrams: Auto-detected, cropped, placed at relevant positions
+
+Pipeline:
+  Phase 1:             Audio extraction + Keyframe extraction (parallel)
+  Phase 2:             Groq Whisper transcription
+  Phase 3:             Gemini frame analysis — grounded in that transcript
+  Phase 4:             Diagram cropping
+  Phase 5:             Gemini 2.5 Pro structuring (structured JSON output)
+  Phase 6:             Markdown assembly + diagram-reference validation
+
+Note on phases 2→3: these used to run in parallel for speed. They're now
+sequential on purpose — frame analysis reads the transcript to judge whether
+a frame is actually being discussed and to disambiguate what's on it, which
+needs the transcript to already exist. Trades a few seconds of latency per
+chunk for materially better diagram captions/placement.
+"""
+
+import os
+import re
+import json
+import base64
+import uuid
+import asyncio
+import subprocess
+import shutil
+import tempfile
+import time
+from typing import Optional
+from pathlib import Path
+from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
+
+from pydantic import BaseModel
+
+_executor = ThreadPoolExecutor(max_workers=8)
+from services.gemini_client import get_gemini_client
+from services import object_storage
+# DB-backed (see services/job_store.py) — job state now survives a process
+# restart/redeploy and is visible across replicas, not just held in this
+# process's RAM. Every existing jobs[...] call site below is unchanged.
+from services.job_store import jobs
+
+
+class ChunkNotes(BaseModel):
+    """Structured-output schema for one chunk's Gemini-Pro structuring call.
+
+    Requesting this via response_schema (instead of freeform text we then
+    regex-strip ```markdown fences off of) guarantees valid JSON back —
+    no more "the model wrapped it in a fence a different way" parse misses.
+    """
+    title: str
+    markdown: str
+
+def call_gemini_with_retry(client, model: str, contents: list, config, retries=4, initial_delay=2.0):
+    """Executes models.generate_content with exponential backoff on transient failures."""
+    import time
+    from google.genai.errors import APIError
+    
+    last_error = None
+    for attempt in range(retries):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config
+            )
+        except APIError as e:
+            last_error = e
+            msg = str(e).lower()
+            is_transient = any(x in msg for x in ["503", "500", "504", "429", "unavailable", "rate limit", "exhausted", "overloaded"])
+            if not is_transient and hasattr(e, "status") and e.status in (503, 429, 500, 504):
+                is_transient = True
+                
+            if is_transient:
+                delay = initial_delay * (2 ** attempt)
+                print(f"[Gemini Retry] Attempt {attempt + 1} failed with transient error: {e}. Retrying in {delay}s...")
+                time.sleep(delay)
+            else:
+                raise e
+        except Exception as e:
+            last_error = e
+            msg = str(e).lower()
+            is_transient = any(x in msg for x in ["503", "500", "504", "429", "unavailable", "rate limit", "exhausted", "overloaded"])
+            if is_transient:
+                delay = initial_delay * (2 ** attempt)
+                print(f"[Gemini Retry] Attempt {attempt + 1} failed with Exception: {e}. Retrying in {delay}s...")
+                time.sleep(delay)
+            else:
+                raise e
+    
+    raise last_error
+
+# ── FFmpeg paths ─────────────────────────────────────────────────────
+def _get_ffmpeg_cmd(name: str) -> str:
+    local = Path(__file__).parent.parent / "bin" / "ffmpeg-8.1-essentials_build" / "bin" / f"{name}.exe"
+    return str(local) if local.exists() else name
+
+FFMPEG  = _get_ffmpeg_cmd("ffmpeg")
+FFPROBE = _get_ffmpeg_cmd("ffprobe")
+
+
+def _update_job(job_id: str, step: str, progress: int, detail: str = ""):
+    if job_id in jobs:
+        jobs[job_id].update(step=step, progress=progress, detail=detail)
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  UTILITIES
+# ═════════════════════════════════════════════════════════════════════
+def get_video_duration(video_path: str) -> float:
+    """Get video duration in seconds via ffprobe."""
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+            encoding="utf-8", errors="replace"
+        ).strip()
+        return float(out)
+    except Exception:
+        return 300.0
+
+
+def compute_max_frames(duration_sec: float) -> int:
+    """~1 frame per 30s + 2 bonus, clamped [5..120] to avoid missing slides on long videos."""
+    return max(5, min(120, int(duration_sec / 30) + 2))
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 1: Extract Audio → mp3
+# ═════════════════════════════════════════════════════════════════════
+def extract_audio(video_path: str, output_path: str) -> str:
+    r = subprocess.run(
+        [FFMPEG, "-y", "-i", video_path,
+         "-vn", "-acodec", "libmp3lame",
+         "-ar", "16000", "-ac", "1", "-b:a", "64k",
+         "-threads", "4", output_path],
+        capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg audio failed: {r.stderr[:400]}")
+    return output_path
+
+
+def extract_audio_chunk(video_path: str, output_path: str, start_t: float, duration_t: float) -> str:
+    """Extract a specific segment of audio from start_t for duration_t seconds."""
+    r = subprocess.run(
+        [FFMPEG, "-y", "-ss", str(start_t), "-t", str(duration_t), "-i", video_path,
+         "-vn", "-acodec", "libmp3lame",
+         "-ar", "16000", "-ac", "1", "-b:a", "64k",
+         "-threads", "4", output_path],
+        capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg audio chunk failed: {r.stderr[:400]}")
+    return output_path
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 2: Extract Keyframes — count scales with video length
+# ═════════════════════════════════════════════════════════════════════
+def extract_keyframes(video_path: str, max_frames: int = 0) -> list[dict]:
+    """Scene-change detection PLUS a periodic backstop. Returns [{'b64','width','height','time'}].
+
+    Scene-cut detection alone misses a lecturer incrementally writing on a
+    static whiteboard for a couple of minutes — the frame changes gradually
+    rather than in one histogram-crossing jump, so it can go completely
+    unsampled between hard cuts. The periodic backstop forces a capture at
+    least every `max_interval` seconds regardless of whether anything
+    "cut," so slow/incremental board-writing still gets refreshed on a
+    schedule. Scene cuts still give fast, opportunistic captures for actual
+    slide changes; this only fills the gaps between them.
+    """
+    import cv2
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
+
+    fps          = cap.get(cv2.CAP_PROP_FPS) or 30
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration     = total_frames / fps
+
+    if max_frames <= 0:
+        max_frames = compute_max_frames(duration)
+
+    print(f"[keyframes] {duration:.0f}s video → up to {max_frames} frames")
+
+    results      = []
+    prev_hist    = None
+    min_interval = max(2.0, duration / (max_frames * 2))
+    # Never tighter than min_interval, and matches the ~1-frame-per-N-seconds
+    # pacing max_frames already assumes, capped at 45s so a long static
+    # stretch still gets refreshed a handful of times rather than once.
+    target_interval = duration / max(max_frames, 1)
+    max_interval = max(min_interval, min(45.0, target_interval))
+    last_kf_time = -min_interval
+    check_every  = max(1, int(fps * 0.5))
+    idx          = 0
+
+    while True:
+        if not cap.grab():
+            break
+        t = idx / fps
+        idx += 1
+        if idx % check_every != 0:
+            continue
+
+        ok, frame = cap.retrieve()
+        if not ok:
+            continue
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        hist = cv2.calcHist([gray], [0], None, [64], [0, 256])
+        cv2.normalize(hist, hist)
+
+        is_scene_cut = False
+        if prev_hist is not None:
+            diff = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
+            is_scene_cut = diff > 0.25 and (t - last_kf_time) >= min_interval
+
+        is_periodic_due = (t - last_kf_time) >= max_interval
+
+        if is_scene_cut or is_periodic_due:
+            h, w  = frame.shape[:2]
+            scale = min(1024 / w, 768 / h, 1.0)
+            resized = cv2.resize(frame, (int(w * scale), int(h * scale)))
+            _, buf  = cv2.imencode('.jpg', resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            results.append({
+                'b64': base64.b64encode(buf).decode(),
+                'width': int(w * scale), 'height': int(h * scale),
+                'time': round(t, 1),
+            })
+            last_kf_time = t
+            if len(results) >= max_frames:
+                break
+        prev_hist = hist.copy()
+
+    cap.release()
+
+    # Fallback: evenly-spaced if too few scene changes
+    if len(results) < 4:
+        cap   = cv2.VideoCapture(video_path)
+        count = min(max_frames, 8)
+        step  = max(1, total_frames // count)
+        results = []
+        for i in range(0, total_frames, step):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ok, frame = cap.read()
+            if ok:
+                h, w  = frame.shape[:2]
+                scale = min(1024 / w, 768 / h, 1.0)
+                resized = cv2.resize(frame, (int(w * scale), int(h * scale)))
+                _, buf  = cv2.imencode('.jpg', resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                results.append({
+                    'b64': base64.b64encode(buf).decode(),
+                    'width': int(w * scale), 'height': int(h * scale),
+                    'time': round(i / fps, 1),
+                })
+                if len(results) >= count:
+                    break
+        cap.release()
+
+    print(f"[keyframes] Got {len(results)} frames")
+    return results
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 3: Groq Whisper Transcription (BLAZING FAST)
+# ═════════════════════════════════════════════════════════════════════
+async def transcribe_with_gemini(audio_path: str) -> str:
+    """Transcription using Gemini 2.5 Flash as a fallback."""
+    print(f"[transcribe] Preparing Gemini client for fallback transcription...")
+    try:
+        client = get_gemini_client()
+    except Exception as e:
+        print(f"[transcribe] Failed to obtain Gemini client: {e}")
+        raise e
+
+    print(f"[transcribe] Uploading {audio_path} to Gemini Files API...")
+    audio_file = await asyncio.get_event_loop().run_in_executor(
+        _executor,
+        lambda: client.files.upload(file=Path(audio_path))
+    )
+
+    try:
+        # Wait for file to become active
+        for _ in range(30):
+            file_ref = client.files.get(name=audio_file.name)
+            if file_ref.state.name == "ACTIVE":
+                break
+            elif file_ref.state.name == "FAILED":
+                raise Exception("Gemini audio file processing failed.")
+            print("[transcribe] Waiting for audio file processing...")
+            await asyncio.sleep(1.0)
+
+        print("[transcribe] Sending transcription prompt to Gemini 2.5 Flash...")
+        def _call():
+            return client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[
+                    audio_file,
+                    "Transcribe this audio file accurately. Keep all spoken words, technical terms, and equations. Do not summarize; output the exact transcription."
+                ]
+            )
+        response = await asyncio.get_event_loop().run_in_executor(_executor, _call)
+        return response.text.strip() if response.text else ""
+    finally:
+        # Clean up file
+        try:
+            await asyncio.get_event_loop().run_in_executor(
+                _executor,
+                lambda: client.files.delete(name=audio_file.name)
+            )
+            print("[transcribe] Cleaned up temporary audio file from Gemini storage.")
+        except Exception as e:
+            print(f"[transcribe] Warning: Failed to delete temporary audio file {audio_file.name}: {e}")
+
+
+def _is_transient_transcribe_error(e: Exception) -> bool:
+    """True for network blips / server-side overload — worth retrying the
+    same backend. False for auth/bad-request errors, where retrying is
+    pointless and we should fall back immediately instead."""
+    status = getattr(e, "status_code", None) or getattr(e, "status", None)
+    if status in (408, 409, 429, 500, 502, 503, 504):
+        return True
+    msg = str(e).lower()
+    return any(x in msg for x in [
+        "429", "500", "502", "503", "504", "timeout", "timed out",
+        "connection", "unavailable", "overloaded", "rate limit", "temporarily",
+    ])
+
+
+async def _transcribe_with_groq_once(audio_path: str, duration: float, groq_key: str) -> str:
+    """Single attempt, no retry/fallback logic — that lives in the caller."""
+    from groq import Groq
+
+    client = Groq(api_key=groq_key)
+    MAX_BYTES = 24 * 1024 * 1024
+
+    def _transcribe_one(path: str) -> str:
+        with open(path, "rb") as f:
+            resp = client.audio.transcriptions.create(
+                file=(os.path.basename(path), f.read()),
+                model="whisper-large-v3-turbo",
+                # No `language` pinned — let Whisper auto-detect. Forcing "en"
+                # mistranscribes any lecture that code-switches (e.g. Hindi/
+                # English), which is common and not something we should assume
+                # away just because the notes get explained in English.
+                response_format="text",
+            )
+        return resp.strip() if isinstance(resp, str) else resp.text.strip()
+
+    loop = asyncio.get_event_loop()
+    file_size = os.path.getsize(audio_path)
+
+    if file_size <= MAX_BYTES:
+        res = await loop.run_in_executor(_executor, _transcribe_one, audio_path)
+        if not res.strip():
+            raise RuntimeError("Groq transcription returned empty text.")
+        return res
+
+    # Split large audio into 20-min chunks
+    chunk_dur = 1200
+    chunks = []
+    for start in range(0, int(duration) + 1, chunk_dur):
+        cp = audio_path.replace('.mp3', f'_c{start}.mp3')
+        subprocess.run(
+            [FFMPEG, "-y", "-ss", str(start), "-t", str(chunk_dur),
+             "-i", audio_path, "-acodec", "copy", cp],
+            capture_output=True, timeout=60
+        )
+        if os.path.exists(cp) and os.path.getsize(cp) > 500:
+            chunks.append(cp)
+
+    from concurrent.futures import ThreadPoolExecutor as TPE
+    results = []
+    with TPE(max_workers=4) as pool:
+        futs = {pool.submit(_transcribe_one, c): i for i, c in enumerate(chunks)}
+        for fut in futs:
+            results.append((futs[fut], fut.result()))
+
+    for c in chunks:
+        try: os.unlink(c)
+        except: pass
+
+    results.sort()
+    combined = " ".join(t for _, t in results if t).strip()
+    if not combined:
+        raise RuntimeError("Groq chunked transcription returned empty text.")
+    return combined
+
+
+_local_whisper_model = None
+
+
+def _get_local_whisper_model():
+    """Lazily loads a local faster-whisper model once per process and reuses
+    it. Only touched when both Groq and Gemini have failed — this is the
+    zero-cost, zero-rate-limit, zero-external-dependency last resort."""
+    global _local_whisper_model
+    if _local_whisper_model is None:
+        from faster_whisper import WhisperModel
+        model_size = os.environ.get("LOCAL_WHISPER_MODEL", "small")
+        compute_type = os.environ.get("LOCAL_WHISPER_COMPUTE", "int8")
+        print(f"[transcribe] Loading local faster-whisper model '{model_size}' ({compute_type})...")
+        _local_whisper_model = WhisperModel(model_size, compute_type=compute_type)
+    return _local_whisper_model
+
+
+def _transcribe_with_local_whisper_sync(audio_path: str) -> str:
+    model = _get_local_whisper_model()
+    segments, _info = model.transcribe(audio_path, beam_size=5)
+    return " ".join(seg.text.strip() for seg in segments).strip()
+
+
+async def transcribe_with_local_whisper(audio_path: str) -> str:
+    """Runs Whisper locally on this machine's CPU/GPU — no API key, no
+    quota, no network dependency. Slower than Groq's hardware-accelerated
+    inference, so it's only used as the final fallback after Groq and
+    Gemini have both failed, not as a first choice."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(_executor, _transcribe_with_local_whisper_sync, audio_path)
+
+
+async def transcribe_with_groq(audio_path: str, duration: float = 0, retries: int = 2) -> str:
+    """Groq whisper-large-v3-turbo (retried on transient errors) → Gemini
+    2.5 Flash → local faster-whisper, in that order. Each stage is only
+    reached if every earlier one failed or wasn't configured."""
+    groq_key = os.environ.get("GROQ_API_KEY")
+    groq_configured = groq_key and groq_key.strip() and groq_key.strip() != "your_key_here"
+
+    if groq_configured:
+        last_groq_err = None
+        for attempt in range(retries + 1):
+            try:
+                return await _transcribe_with_groq_once(audio_path, duration, groq_key)
+            except Exception as e:
+                last_groq_err = e
+                if _is_transient_transcribe_error(e) and attempt < retries:
+                    delay = 2.0 * (2 ** attempt)
+                    print(f"[transcribe] Groq attempt {attempt + 1} failed (transient): {e}. Retrying in {delay}s...")
+                    await asyncio.sleep(delay)
+                    continue
+                break
+        print(f"[transcribe] Groq transcription failed: {last_groq_err}. Falling back to Gemini...")
+    else:
+        print("[transcribe] Groq API key is missing. Using Gemini fallback directly...")
+
+    try:
+        return await transcribe_with_gemini(audio_path)
+    except Exception as e:
+        print(f"[transcribe] Gemini fallback also failed: {e}. Falling back to local Whisper...")
+
+    try:
+        return await transcribe_with_local_whisper(audio_path)
+    except Exception as e:
+        raise RuntimeError(f"All transcription backends (Groq, Gemini, local Whisper) failed. Last error: {e}") from e
+
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 4: Gemini Vision — Detect & describe diagrams in frames
+# ═════════════════════════════════════════════════════════════════════
+async def analyze_frames_for_diagrams(frames: list[dict], transcript: str = "") -> list[dict]:
+    """One Gemini call to classify all frames + get crop regions.
+
+    `transcript` is the audio transcript for this same time segment. Passing
+    it lets the model judge whether a frame is actually being discussed right
+    now (vs. a stray shot of an old whiteboard) and disambiguate what a vague
+    diagram is showing using what the lecturer is saying about it.
+    """
+    from google import genai
+    from google.genai import types
+
+    client = get_gemini_client()
+
+    transcript_block = (
+        f"AUDIO TRANSCRIPT for this segment (use it to judge which frames are\n"
+        f"actively being discussed, and to disambiguate what a diagram shows):\n"
+        f'"""{transcript.strip()}"""\n\n'
+        if transcript and transcript.strip()
+        else "(No transcript available for this segment.)\n\n"
+    )
+
+    prompt = f"""{transcript_block}Analyze these lecture video frames. For EACH frame (numbered 0, 1, 2, ...):
+1. Does it contain a DIAGRAM, EQUATION, FORMULA, GRAPH, CHART, or BOARD WRITING that is actually relevant to what's being taught (cross-check against the transcript above)?
+2. If yes, describe what it shows (1-2 sentences) — use the transcript to say what it IS, not just what it looks like.
+3. Crop region percentages for just the diagram (x_pct, y_pct, w_pct, h_pct).
+
+Return STRICT JSON only:
+{{
+  "frames": [
+    {{"index": 0, "is_diagram": true, "description": "...", "crop": {{"x_pct": 10, "y_pct": 5, "w_pct": 80, "h_pct": 85}}, "keywords": ["force","Newton"]}},
+    {{"index": 1, "is_diagram": false, "description": "Lecturer speaking", "crop": null, "keywords": []}}
+  ]
+}}"""
+
+    def _analyze():
+        contents = [prompt]
+        for i, f in enumerate(frames):
+            contents.append(f"\n[Frame {i} at {f['time']}s]")
+            contents.append(types.Part.from_bytes(
+                data=base64.b64decode(f['b64']), mime_type="image/jpeg"
+            ))
+        resp = call_gemini_with_retry(
+            client=client,
+            model="gemini-2.5-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=4000)
+        )
+        txt = resp.text.strip()
+        txt = re.sub(r'^```(?:json)?\s*', '', txt)
+        txt = re.sub(r'\s*```$', '', txt)
+        m = re.search(r'\{[\s\S]*\}', txt)
+        if m:
+            try: return json.loads(m.group(0)).get("frames", [])
+            except: pass
+            
+        m2 = re.search(r'\[[\s\S]*\]', txt)
+        if m2:
+            try: return json.loads(m2.group(0))
+            except: pass
+            
+        return []
+
+    result = await asyncio.get_event_loop().run_in_executor(_executor, _analyze)
+
+    amap = {item['index']: item for item in result}
+    enriched = []
+    for i, f in enumerate(frames):
+        info = amap.get(i, {})
+        enriched.append({
+            **f,
+            'is_diagram':  info.get('is_diagram', False),
+            'description': info.get('description', ''),
+            'crop':        info.get('crop'),
+            'keywords':    info.get('keywords', []),
+        })
+    return enriched
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 5: Crop diagram region from frame
+# ═════════════════════════════════════════════════════════════════════
+def crop_diagram(frame: dict) -> str:
+    """Crop diagram area using percent coords. Returns b64."""
+    if not frame.get('is_diagram') or not frame.get('crop'):
+        return frame.get('b64', '')
+    try:
+        from PIL import Image
+        c = frame['crop']
+        img = Image.open(BytesIO(base64.b64decode(frame['b64'])))
+        W, H = img.size
+        x = max(0, int(c['x_pct'] / 100 * W))
+        y = max(0, int(c['y_pct'] / 100 * H))
+        w = max(50, int(c['w_pct'] / 100 * W))
+        h = max(50, int(c['h_pct'] / 100 * H))
+        w = min(w, W - x); h = min(h, H - y)
+        cropped = img.crop((x, y, x + w, y + h))
+        pad = 10
+        padded = Image.new("RGB", (w + 2*pad, h + 2*pad), (255, 255, 255))
+        padded.paste(cropped, (pad, pad))
+        w_pad, h_pad = padded.size
+        frame['crop_width'] = w_pad
+        frame['crop_height'] = h_pad
+        buf = BytesIO()
+        padded.save(buf, format='JPEG', quality=90)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return frame.get('b64', '')
+
+
+_tesseract_configured = False
+
+
+def ocr_diagram_text(cropped_b64: str) -> str:
+    """Runs Tesseract OCR on a cropped diagram image and returns whatever
+    text it can read — exact characters, not a paraphrase, so formulas and
+    labels the vision model might otherwise guess at get a ground-truth
+    source to check against. Best-effort: any failure (Tesseract not
+    installed, illegible handwriting) just returns an empty string and
+    never breaks the pipeline — the vision-model description alone is
+    still there as a fallback.
+    """
+    global _tesseract_configured
+    if not cropped_b64:
+        return ""
+    try:
+        import pytesseract
+        from PIL import Image
+
+        if not _tesseract_configured:
+            # Windows dev convenience: pytesseract only finds `tesseract`
+            # via PATH, which the UB-Mannheim installer doesn't always add.
+            # The Linux/Docker deploy installs tesseract-ocr via apt, which
+            # does put it on PATH, so this branch is a no-op there.
+            if os.name == "nt" and not shutil.which("tesseract"):
+                default_win_path = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+                if os.path.exists(default_win_path):
+                    pytesseract.pytesseract.tesseract_cmd = default_win_path
+            _tesseract_configured = True
+
+        img = Image.open(BytesIO(base64.b64decode(cropped_b64)))
+        text = pytesseract.image_to_string(img)
+        return text.strip()
+    except Exception as e:
+        print(f"[ocr] Skipped (unavailable or failed): {e}")
+        return ""
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  STEP 6: Gemini 2.5 Pro Structuring (PREMIUM QUALITY MARKDOWN)
+# ═════════════════════════════════════════════════════════════════════
+async def structure_notes_pro(
+    transcript: str, enriched_frames: list[dict],
+    subject: str, topic: str, language: str = "English"
+) -> dict:
+    """Returns {'title': str, 'markdown': str} via Gemini structured output."""
+    from google import genai
+    from google.genai import types
+
+    client = get_gemini_client()
+
+    frame_ctx = "\n".join([
+        f"Frame {i} ({f['time']}s): {f['description'] or 'No diagram'} {'[HAS DIAGRAM]' if f['is_diagram'] else ''}"
+        + (f"\n  OCR text (ground truth — exact characters read off the image; "
+           f"trust this over the description for precise wording/formulas): {f['ocr_text']}"
+           if f.get('ocr_text') else "")
+        for i, f in enumerate(enriched_frames)
+    ])
+
+    prompt = f"""You are an ELITE Indian exam topper creating a WORLD-CLASS structured study guide in Markdown.
+
+SUBJECT: {subject} | TOPIC: {topic}
+LANGUAGE: Explain concepts in {language}. (Keep technical terms, formulas, and labels in English)
+
+DIAGRAM FRAMES AVAILABLE:
+{frame_ctx}
+
+TRANSCRIPT:
+{transcript}
+
+══════════════════════════════════════════════════
+Create comprehensive notes using beautiful Markdown styling.
+══════════════════════════════════════════════════
+
+RULES:
+1. Write a beautiful, comprehensive study guide in Markdown format.
+2. Use headings (##, ###), bullet points, bold text, and blockquotes for important definitions.
+3. For formulas, use LaTeX syntax enclosed in $$ (e.g., $$F = ma$$).
+4. For EVERY [HAS DIAGRAM] frame, you MUST insert an image tag exactly like this: `![diagram](frame_index)` where `frame_index` is the number. Example: `![diagram](2)`
+5. Place the diagram tag immediately AFTER the paragraph explaining it.
+6. Cover EVERYTHING in the transcript.
+7. Add a "Practice Questions" or "Summary" section at the end.
+8. Use {language} for explanations naturally where helpful, but retain English for complex technical jargon.
+9. Also return a short, specific "title" for this section of the lecture (not just the subject name).
+10. When you read text/formulas/labels off a diagram image below, transcribe them EXACTLY as shown — these are tightly cropped close-ups of just the diagram, so treat what's legible in them as ground truth over any paraphrase you might otherwise guess at."""
+
+    def _structure():
+        contents = [prompt]
+        for i, f in enumerate(enriched_frames):
+            if f.get('is_diagram'):
+                # Use the tightly-cropped diagram image (not the full raw frame,
+                # which also has the lecturer/background in it) — a cleaner,
+                # zoomed-in image gets more accurate formula/label readings.
+                img_b64 = f.get('cropped_b64') or f.get('b64', '')
+                if not img_b64:
+                    continue
+                contents.append(f"\n[DIAGRAM Frame {i}]:")
+                contents.append(types.Part.from_bytes(
+                    data=base64.b64decode(img_b64), mime_type="image/jpeg"
+                ))
+
+        resp = call_gemini_with_retry(
+            client=client,
+            model="gemini-2.5-pro",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=0.2, max_output_tokens=16000,
+                response_mime_type="application/json",
+                response_schema=ChunkNotes,
+            )
+        )
+        try:
+            data = json.loads(resp.text)
+            return {"title": data.get("title", topic), "markdown": data.get("markdown", "")}
+        except Exception:
+            # Defense in depth: structured output should always be valid JSON,
+            # but if a retried/older model response ever isn't, salvage what
+            # we can rather than losing the whole chunk.
+            txt = resp.text.strip()
+            txt = re.sub(r'^```(?:json)?\s*', '', txt)
+            txt = re.sub(r'\s*```$', '', txt)
+            try:
+                data = json.loads(txt)
+                return {"title": data.get("title", topic), "markdown": data.get("markdown", "")}
+            except Exception:
+                return {"title": topic, "markdown": txt}
+
+    return await asyncio.get_event_loop().run_in_executor(_executor, _structure)
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  MAIN PIPELINE
+# ═════════════════════════════════════════════════════════════════════
+async def process_video(
+    job_id: str, video_path: str,
+    subject: str = "General", topic: str = "Lecture Notes",
+    language: str = "English"
+):
+    import math
+    with tempfile.TemporaryDirectory(prefix="nexusnotes_") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        t0 = time.time()
+
+        try:
+            # ── Get duration first ────────────────────────────────────
+            duration = get_video_duration(video_path)
+            max_kf   = compute_max_frames(duration)
+            print(f"[pipeline] Video: {duration:.0f}s, will extract ~{max_kf} frames")
+
+            # ── Phase 1: Keyframe extraction (entire video) ───────────
+            _update_job(job_id, "extracting_audio", 5, "🚀 Analyzing video frames...")
+            loop = asyncio.get_event_loop()
+            
+            # Extract keyframes for the entire video at once
+            all_raw_frames = await loop.run_in_executor(_executor, extract_keyframes, video_path, max_kf)
+            _update_job(job_id, "extracting_frames", 15,
+                        f"✅ {len(all_raw_frames)} frames extracted from {duration:.0f}s video")
+
+            # ── Divide processing into 15-minute segments ─────────────
+            chunk_dur = 900.0  # 15 minutes
+            num_chunks = int(math.ceil(duration / chunk_dur))
+            if num_chunks == 0:
+                num_chunks = 1
+
+            chunk_markdowns = []
+            all_enriched_frames = []
+            global_frame_offset = 0
+            all_transcripts = []
+            final_title = topic
+            successful_chunks = 0
+
+            MAX_CHUNK_RETRIES = 2
+
+            async def _run_one_chunk(c_idx: int, start_t: float, end_t: float, cur_duration: float):
+                """Does the actual transcribe→analyze→crop→structure work for
+                one chunk. Raises on failure; the caller decides whether to
+                retry. Kept side-effect-free w.r.t. the outer accumulator
+                lists so a failed attempt can be retried cleanly."""
+                detail_msg = f"⚡ Processing chunk {c_idx+1}/{num_chunks} ({start_t:.0f}s - {end_t:.0f}s)..."
+                print(f"[pipeline] {detail_msg}")
+                _update_job(job_id, "transcribing", int(20 + (c_idx / num_chunks) * 60), detail_msg)
+
+                chunk_raw_frames = [f for f in all_raw_frames if start_t <= f['time'] < end_t]
+
+                audio_chunk_path = str(work_dir / f"audio_chunk_{c_idx}.mp3")
+                await loop.run_in_executor(_executor, extract_audio_chunk, video_path, audio_chunk_path, start_t, cur_duration)
+
+                # Transcribe FIRST — frame analysis is grounded in the transcript
+                # (see module docstring), so it can no longer run concurrently
+                # with transcription the way it used to.
+                transcript_text = await transcribe_with_groq(audio_chunk_path, cur_duration)
+
+                try: os.unlink(audio_chunk_path)
+                except: pass
+
+                _update_job(job_id, "analyzing_visuals", int(20 + (c_idx / num_chunks) * 60) + 5,
+                            f"👁️ Cross-referencing {len(chunk_raw_frames)} frames with transcript...")
+                chunk_enriched_frames = await analyze_frames_for_diagrams(chunk_raw_frames, transcript_text)
+
+                n_chunk_diagrams = sum(1 for f in chunk_enriched_frames if f.get('is_diagram'))
+                print(f"[pipeline] Chunk {c_idx+1}: {n_chunk_diagrams} diagrams found. Cropping + OCR...")
+
+                def _crop_chunk():
+                    for f in chunk_enriched_frames:
+                        f['cropped_b64'] = crop_diagram(f)
+                        if f.get('is_diagram'):
+                            f['ocr_text'] = ocr_diagram_text(f['cropped_b64'])
+                await loop.run_in_executor(_executor, _crop_chunk)
+
+                print(f"[pipeline] Structuring notes for chunk {c_idx+1}...")
+                chunk_notes = await structure_notes_pro(
+                    transcript_text or "(No audio transcription available for this section)",
+                    chunk_enriched_frames, subject, topic, language
+                )
+                return transcript_text, chunk_enriched_frames, chunk_notes
+
+            last_chunk_err = None
+            for c_idx in range(num_chunks):
+                start_t = c_idx * chunk_dur
+                end_t = min(start_t + chunk_dur, duration)
+                cur_duration = end_t - start_t
+                if cur_duration <= 0:
+                    continue
+
+                chunk_result = None
+                for attempt in range(MAX_CHUNK_RETRIES + 1):
+                    try:
+                        chunk_result = await _run_one_chunk(c_idx, start_t, end_t, cur_duration)
+                        break
+                    except Exception as e:
+                        last_chunk_err = e
+                        if attempt < MAX_CHUNK_RETRIES:
+                            delay = 3.0 * (2 ** attempt)
+                            print(f"[pipeline] Chunk {c_idx+1} attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
+                            _update_job(job_id, "transcribing", int(20 + (c_idx / num_chunks) * 60),
+                                        f"⚠️ Chunk {c_idx+1} hit an error, retrying ({attempt + 1}/{MAX_CHUNK_RETRIES})...")
+                            await asyncio.sleep(delay)
+
+                if chunk_result is None:
+                    # Don't let one bad chunk discard every chunk already
+                    # completed — note the gap in the notes and keep going.
+                    print(f"[pipeline] Chunk {c_idx+1} failed after {MAX_CHUNK_RETRIES + 1} attempts: {last_chunk_err}")
+                    chunk_markdowns.append(
+                        f"\n\n> ⚠️ **Note:** the segment from {start_t:.0f}s–{end_t:.0f}s could not be "
+                        f"processed and was skipped ({last_chunk_err}). The rest of the lecture continues below."
+                    )
+                    continue
+
+                transcript_text, chunk_enriched_frames, chunk_notes = chunk_result
+
+                if transcript_text.strip():
+                    all_transcripts.append(transcript_text)
+
+                chunk_md = chunk_notes.get("markdown", "")
+                if c_idx == 0 and chunk_notes.get("title"):
+                    final_title = chunk_notes["title"]
+
+                # Adjust the locally referenced frame indices in the generated markdown chunk to align globally
+                chunk_md_adjusted = re.sub(
+                    r'!\[diagram\]\((\d+)\)',
+                    lambda m: f'![diagram]({global_frame_offset + int(m.group(1))})',
+                    chunk_md
+                )
+                chunk_markdowns.append(chunk_md_adjusted)
+
+                # Append to global lists and update offset
+                all_enriched_frames.extend(chunk_enriched_frames)
+                global_frame_offset += len(chunk_enriched_frames)
+                successful_chunks += 1
+
+            if successful_chunks == 0:
+                raise RuntimeError(
+                    f"All {num_chunks} chunk(s) failed to process — nothing to show. "
+                    f"Last error: {last_chunk_err}"
+                )
+
+            # ── Phase 6: Assembly ──────────────────────────────────────
+            _update_job(job_id, "rendering", 90, "🎨 Formatting Topper Flow...")
+
+            # Diagram images — uploaded to object storage when configured
+            # (services/object_storage.py), falling back to inline base64
+            # data URIs when it isn't (the original behavior, zero setup
+            # needed for local dev).
+            diagram_images = {}
+
+            def _assemble_diagram_images():
+                for i, f in enumerate(all_enriched_frames):
+                    if not f.get('is_diagram'):
+                        continue
+                    b64 = f.get('cropped_b64') or f.get('b64', '')
+                    if not b64:
+                        continue
+                    uploaded_url = object_storage.upload_diagram_image(job_id, i, base64.b64decode(b64))
+                    diagram_images[str(i)] = uploaded_url or f"data:image/jpeg;base64,{b64}"
+
+            await loop.run_in_executor(_executor, _assemble_diagram_images)
+
+            # Join markdown of all chunks
+            full_markdown = "\n\n".join(chunk_markdowns)
+            # Drop any ![diagram](n) the model hallucinated for a frame we
+            # don't actually have an image for, so the frontend never
+            # silently renders a broken/blank image slot.
+            full_markdown = re.sub(
+                r'!\[diagram\]\((\d+)\)',
+                lambda m: m.group(0) if m.group(1) in diagram_images else '',
+                full_markdown
+            )
+            full_transcript = " ".join(all_transcripts)
+
+            canvas = {
+                "title": final_title,
+                "markdownContent": full_markdown,
+                "diagramImages": diagram_images,
+                "lines": [],
+                "stickies": [],
+                "images": []
+            }
+
+            elapsed = round(time.time() - t0, 1)
+            jobs[job_id]["status"]     = "completed"
+            jobs[job_id]["result"]     = canvas
+            jobs[job_id]["transcript"] = full_transcript
+            _update_job(job_id, "done", 100,
+                        f"✅ Done in {elapsed}s — Topper Flow generated!")
+
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            jobs[job_id]["status"] = "error"
+            jobs[job_id]["error"]  = str(e)
+            _update_job(job_id, "error", 0, str(e))
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  CANVAS BUILDER — Page-Aware Section Block Layout
+#  • A4_WIDTH=800 / A4_HEIGHT=1131 / PAGE_GAP=40
+#  • Each section block is measured, then placed—bumped to next page if needed
+#  • Images cropped from video frames are embedded inline inside each block
+# ═════════════════════════════════════════════════════════════════════
+
+A4_W    = 800
+A4_H    = 1131
+PG_GAP  = 40
+PG_SLOT = A4_H + PG_GAP   # 1171 px per page slot
+
+MARGIN_X  = 40    # left margin inside page
+MARGIN_Y  = 36    # top/bottom margin inside page
+COL_W     = A4_W - MARGIN_X * 2   # 720 px
+
+INNER_PAD = 20    # padding inside section bg
+INNER_GAP = 40    # gap between inner cards (high value prevents overlap)
+OUTER_GAP = 60    # gap between section blocks
+HEADER_H  = 40    # colored section header bar height
+
+SECTION_THEMES = [
+    ("#6366f1", "#eef2ff"),   # Indigo
+    ("#0ea5e9", "#f0f9ff"),   # Sky
+    ("#10b981", "#f0fdf4"),   # Emerald
+    ("#f59e0b", "#fffbeb"),   # Amber
+    ("#8b5cf6", "#faf5ff"),   # Violet
+    ("#ef4444", "#fef2f2"),   # Red
+    ("#ec4899", "#fdf2f8"),   # Pink
+    ("#14b8a6", "#f0fdfa"),   # Teal
+]
+
+
+def _page_top(page_idx: int) -> int:
+    return page_idx * PG_SLOT + MARGIN_Y
+
+
+def _page_bottom(page_idx: int) -> int:
+    return page_idx * PG_SLOT + A4_H - MARGIN_Y
+
+
+def build_canvas(structured: dict, frames: list[dict]) -> dict:
+    stickies    = []
+    n           = 0
+    placed_idxs = set()
+
+    def nid():
+        nonlocal n; n += 1
+        return f"vn_{n}_{uuid.uuid4().hex[:6]}"
+
+    page        = 0
+    y           = _page_top(0)    # current vertical cursor (stage coords)
+    x           = MARGIN_X
+
+    def next_page():
+        nonlocal page, y
+        page += 1
+        y = _page_top(page)
+
+    def ensure_space(needed: int):
+        """If `needed` px won't fit on current page, move to next."""
+        if y + needed > _page_bottom(page):
+            next_page()
+
+    # ── Helpers to emit individual inner-card stickies ─────────────────────
+    def _emit_inner_card(kind: str, h: int, data: dict, cy: int, ix: int, iw: int):
+        """Emit one inner card at (ix, cy). Returns list of stickies appended."""
+        created = []
+        if kind == "diagram_image":
+            b64 = data["b64"]
+            cap = data.get("caption", "")
+            dw  = data.get("dw", iw)
+            dh  = data.get("dh", 280)
+            created.append({
+                "id": nid(), "x": ix + max(0, (iw - dw) // 2), "y": cy,
+                "width": dw, "height": dh,
+                "text": "", "color": "transparent",
+                "blockType": "diagram_image",
+                "dataURL": f"data:image/jpeg;base64,{b64}",
+            })
+            if cap:
+                created.append({
+                    "id": nid(), "x": ix, "y": cy + dh + 4,
+                    "width": iw, "height": 28,
+                    "text": f"🖼️ _{cap}_",
+                    "color": "#fef9c3", "blockType": "text",
+                })
+        elif kind == "formula":
+            created.append({
+                "id": nid(), "x": ix, "y": cy, "width": iw, "height": h,
+                "text": data["text"],
+                "color": "#fce7f3" if data.get("exam") else "#e0e7ff",
+                "blockType": "formula",
+                "isExamImportant": bool(data.get("exam")),
+            })
+        elif kind == "definition":
+            created.append({
+                "id": nid(), "x": ix, "y": cy, "width": iw, "height": h,
+                "text": data["text"],
+                "color": "#dbeafe", "blockType": "quote",
+                "isExamImportant": bool(data.get("exam")),
+            })
+        elif kind == "code":
+            created.append({
+                "id": nid(), "x": ix, "y": cy, "width": iw, "height": h,
+                "text": data["text"],
+                "color": "#0f172a", "blockType": "code",
+            })
+        else:  # text, key_points, summary, margin_note
+            COLOR_MAP = {
+                "key_points":  "#fef9c3",
+                "summary":     "#dcfce7",
+                "margin_note": "#fff7ed",
+            }
+            bg = "#fef3c7" if data.get("imp") else COLOR_MAP.get(kind, "#f8fafc")
+            created.append({
+                "id": nid(), "x": ix, "y": cy, "width": iw, "height": h,
+                "text": data["text"],
+                "color": bg, "blockType": "text",
+            })
+        stickies.extend(created)
+
+    # ── Measure a section's inner cards ────────────────────────────────────
+    def _measure_block(block: list[dict]) -> list[tuple]:
+        """Return list of (kind, height, data) for all non-heading items."""
+        
+        def _calc_text_h(txt: str, chars_per_line=60, line_h=28, pad=40) -> int:
+            if not txt: return pad
+            lines = txt.split('\n')
+            total_lines = sum(max(1, (len(ln) + chars_per_line - 1) // chars_per_line) for ln in lines)
+            return total_lines * line_h + pad
+
+        cards = []
+        for sec in block:
+            t = sec.get("type", "text")
+            if t == "heading":
+                continue
+            elif t == "text":
+                txt = sec.get("text", "")
+                h   = _calc_text_h(txt, chars_per_line=80, line_h=24, pad=20)
+                cards.append(("text", h, {"text": txt, "imp": sec.get("isImportant", False)}))
+            elif t == "formula":
+                lbl = sec.get("label", "")
+                ltx = sec.get("latex", "")
+                drv = sec.get("derivation", "")
+                exam = sec.get("isExamImportant", False)
+                md   = f"📐 **{lbl}**\n$$  {ltx}  $$"
+                if drv: md += f"\n↳ _{drv}_"
+                h = _calc_text_h(md, chars_per_line=55, line_h=26, pad=40)
+                cards.append(("formula", h, {"text": md, "exam": exam}))
+            elif t == "definition":
+                trm  = sec.get("term", "")
+                defn = sec.get("definition", "")
+                exam = sec.get("isExamImportant", False)
+                h = _calc_text_h(f"📖 **{trm}**\n{defn}", chars_per_line=75, line_h=24, pad=24)
+                cards.append(("definition", h, {"text": f"📖 **{trm}**\n{defn}", "exam": exam}))
+            elif t == "diagram_ref":
+                fi  = sec.get("frame_index")
+                cap = sec.get("caption", "")
+                if fi is not None and 0 <= fi < len(frames):
+                    f = frames[fi]
+                    b64 = f.get('cropped_b64') or f.get('b64', '')
+                    if b64:
+                        placed_idxs.add(fi)
+                        ow = f.get('crop_width') or f.get('width', 800)
+                        oh = f.get('crop_height') or f.get('height', 600)
+                        dw = COL_W - INNER_PAD * 2
+                        dh = min(int(dw * oh / max(ow, 1)), 440)
+                        total_h = dh + (32 if cap else 8)
+                        cards.append(("diagram_image", total_h,
+                                      {"b64": b64, "caption": cap, "dw": dw, "dh": dh}))
+            elif t == "step_list":
+                steps = sec.get("steps", [])
+                txt   = f"📋 **{sec.get('title', 'Steps')}**\n\n" + "\n".join(f"{i+1}. {s}" for i, s in enumerate(steps))
+                h = _calc_text_h(txt, chars_per_line=75, pad=24)
+                cards.append(("text", h, {"text": txt}))
+            elif t == "comparison_table":
+                hdrs = sec.get("headers", [])
+                rows = sec.get("rows", [])
+                txt  = f"📊 **{sec.get('title', 'Table')}**\n\n"
+                if hdrs:
+                    txt += "| " + " | ".join(hdrs) + " |\n"
+                    txt += "| " + " | ".join(["---"] * len(hdrs)) + " |\n"
+                for r in rows:
+                    txt += "| " + " | ".join(str(c) for c in r) + " |\n"
+                h = _calc_text_h(txt, chars_per_line=70, line_h=26, pad=30)
+                cards.append(("text", h, {"text": txt}))
+            elif t == "flowchart":
+                nodes = sec.get("nodes", [])
+                conn  = sec.get("connections", "")
+                txt   = f"🔄 **{sec.get('title', 'Process')}**\n\n" + (conn or " → ".join(nodes))
+                h = _calc_text_h(txt)
+                cards.append(("code", h, {"text": txt}))
+            elif t == "key_points":
+                pts = sec.get("points", [])
+                txt = "🔑 **Key Points**\n\n" + "\n".join(f"• {p}" for p in pts)
+                h = _calc_text_h(txt, pad=24)
+                cards.append(("key_points", h, {"text": txt}))
+            elif t == "summary":
+                pts = sec.get("points", [])
+                txt = "📝 **Summary**\n\n" + "\n".join(f"✅ {p}" for p in pts)
+                h = _calc_text_h(txt, pad=24)
+                cards.append(("summary", h, {"text": txt}))
+            elif t == "margin_note":
+                txt = sec.get("text", "")
+                emo = sec.get("emoji", "💡")
+                h = _calc_text_h(f"{emo} {txt}", chars_per_line=65, pad=20)
+                cards.append(("margin_note", h, {"text": f"{emo} {txt}"}))
+        return cards
+
+    def _block_height(inner_cards: list[tuple]) -> int:
+        if not inner_cards:
+            return HEADER_H + INNER_PAD * 2
+        return HEADER_H + INNER_PAD + sum(c[1] for c in inner_cards) + INNER_GAP * (len(inner_cards) - 1) + INNER_PAD
+
+    # ── Title card ─────────────────────────────────────────────────────────
+    title = structured.get("title", "Lecture Notes")
+    ensure_space(76)
+    stickies.append({
+        "id": nid(), "x": x, "y": y, "width": COL_W, "height": 72,
+        "text": title,
+        "color": "#1e1b4b", "blockType": "section_header", "headerColor": "#1e1b4b",
+    })
+    y += 72 + OUTER_GAP
+
+    # ── Group into topic blocks ────────────────────────────────────────────
+    blocks: list[list[dict]] = []
+    cur: list[dict] = []
+    for sec in structured.get("sections", []):
+        if sec.get("type") == "heading" and sec.get("level", 2) <= 2:
+            if cur: blocks.append(cur)
+            cur = [sec]
+        else:
+            cur.append(sec)
+    if cur: blocks.append(cur)
+
+    # If no heading groups (flat list), treat all as one block
+    if not blocks and structured.get("sections"):
+        blocks = [structured["sections"]]
+
+    # ── Render each section block ──────────────────────────────────────────
+    for bi, block in enumerate(blocks):
+        hdr_color, bg_color = SECTION_THEMES[bi % len(SECTION_THEMES)]
+
+        heading_sec  = block[0] if block and block[0].get("type") == "heading" else None
+        heading_text = heading_sec.get("text", "Section") if heading_sec else "Notes"
+
+        inner_cards  = _measure_block(block)
+        block_h      = _block_height(inner_cards)
+        page_avail   = _page_bottom(page) - y    # space left on current page
+
+        # If block doesn't fit at all, go to next page
+        # If block fits entirely, keep on current page
+        # If block is taller than a full page, we keep it anyway (content scrolls)
+        if page_avail < HEADER_H + INNER_PAD + 60 and block_h > page_avail:
+            next_page()
+
+        block_y = y   # top of this section block
+
+        # Background card (rendered first = bottom z-order)
+        stickies.append({
+            "id": nid(), "x": x, "y": block_y,
+            "width": COL_W, "height": block_h,
+            "text": "", "color": bg_color, "blockType": "section_bg",
+        })
+
+        # Header bar
+        stickies.append({
+            "id": nid(), "x": x, "y": block_y,
+            "width": COL_W, "height": HEADER_H,
+            "text": heading_text,
+            "color": hdr_color, "blockType": "section_header", "headerColor": hdr_color,
+        })
+
+        # Inner cards
+        cy = block_y + HEADER_H + INNER_PAD
+        ix = x + INNER_PAD
+        iw = COL_W - INNER_PAD * 2
+
+        for kind, h, data in inner_cards:
+            _emit_inner_card(kind, h, data, cy, ix, iw)
+            cy += h + INNER_GAP
+
+        y = block_y + block_h + OUTER_GAP
+
+    # ── Unplaced diagram frames ────────────────────────────────────────────
+    unplaced = [(i, f) for i, f in enumerate(frames)
+                if f.get('is_diagram') and i not in placed_idxs]
+    if unplaced:
+        ensure_space(HEADER_H + INNER_PAD)
+        stickies.append({
+            "id": nid(), "x": x, "y": y, "width": COL_W, "height": HEADER_H,
+            "text": "📸 Additional Diagrams",
+            "color": "#6366f1", "blockType": "section_header", "headerColor": "#6366f1",
+        })
+        y += HEADER_H + INNER_PAD
+
+        for i, f in unplaced:
+            b64 = f.get('cropped_b64') or f.get('b64', '')
+            if not b64: continue
+            ow = f.get('crop_width') or f.get('width', 800)
+            oh = f.get('crop_height') or f.get('height', 600)
+            dw = COL_W - INNER_PAD * 2
+            dh = min(int(dw * oh / max(ow, 1)), 440)
+            cap = f.get('description', '')
+            total_h = dh + (32 if cap else 8)
+            ensure_space(total_h + INNER_GAP)
+            _emit_inner_card("diagram_image", total_h,
+                             {"b64": b64, "caption": cap, "dw": dw, "dh": dh},
+                             y, x + INNER_PAD, COL_W - INNER_PAD * 2)
+            y += total_h + INNER_GAP
+
+    return {
+        "title": title,
+        "stickies": stickies,
+        "images": [],
+        "total_sections": len(structured.get("sections", [])),
+    }
+
