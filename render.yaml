@@ -1,0 +1,78 @@
+# Render blueprint — provisions the API, the static frontend and Postgres.
+#
+# Deploy: Render Dashboard -> New -> Blueprint -> pick this repo.
+# Everything marked `sync: false` is a secret: Render prompts for it and never
+# stores it in this file.
+#
+# After the first deploy, two things still need doing by hand because they
+# depend on URLs that don't exist until the services are created:
+#   1. Set VITE_API_URL on the web service to the API's URL, then redeploy it
+#      (it is baked in at BUILD time, so changing it needs a rebuild, not a
+#      restart — see src/config.ts).
+#   2. Add the web service's domain to Firebase Console -> Authentication ->
+#      Settings -> Authorized domains, or every sign-in is rejected.
+
+databases:
+  - name: nexus-notes-db
+    plan: free
+
+services:
+  # ── Backend API ────────────────────────────────────────────────────
+  # Docker, not a Python buildpack: the pipeline shells out to ffmpeg and
+  # tesseract, which a buildpack image doesn't have. backend/Dockerfile
+  # installs both.
+  - type: web
+    name: nexus-notes-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: nexus-notes-db
+          property: connectionString
+      - key: ENV
+        value: production
+
+      # Where the Firebase service account JSON is mounted. Add the file
+      # itself under the service's "Secret Files" as firebase-service-account.json.
+      - key: FIREBASE_SERVICE_ACCOUNT_PATH
+        value: /etc/secrets/firebase-service-account.json
+
+      # Browser origin allowed to call this API. Must match the web service's
+      # URL exactly, scheme included, or CORS blocks every request.
+      - key: ALLOWED_ORIGINS
+        sync: false
+
+      # AI providers. Only GEMINI_API_KEY is required — the rest each add a
+      # fallback (see services/llm_router.py and the transcription chain).
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY2
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+
+  # ── Frontend ───────────────────────────────────────────────────────
+  - type: web
+    name: nexus-notes-web
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      # The API's public origin, compiled into the bundle. Without it the
+      # build falls back to guessing localhost:8000, which fails on an
+      # https page as mixed content.
+      - key: VITE_API_URL
+        sync: false
+    routes:
+      # Single-page app: every unknown path must serve index.html, otherwise
+      # a refresh or a shared deep link (/canvas/<id>) 404s at the CDN before
+      # the router ever runs.
+      - type: rewrite
+        source: /*
+        destination: /index.html

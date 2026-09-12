@@ -66,6 +66,17 @@ Two libraries are imported by the code but deliberately left out, each degrading
 
 ## Deploying
 
+`render.yaml` is a Render blueprint that provisions the API (Docker), the static frontend and Postgres in one go: **New → Blueprint →** pick this repo. Secrets are marked `sync: false`, so Render prompts for them rather than keeping them in the file.
+
+Two steps can only happen after the services exist, because they depend on the generated URLs:
+
+1. Set **`VITE_API_URL`** on the web service to the API's URL and redeploy it. It's compiled into the bundle at build time, so it needs a rebuild, not a restart — without it the frontend falls back to guessing `localhost:8000`, which an https page blocks as mixed content.
+2. Add the web service's domain to **Firebase Console → Authentication → Settings → Authorized domains**, or every sign-in is rejected.
+
+Set `ALLOWED_ORIGINS` to the frontend's exact origin (scheme included) or CORS blocks every request.
+
+### Notes
+
 - Build the backend from `backend/Dockerfile` (not a native Python buildpack — it won't have `ffmpeg`/`tesseract-ocr`).
 - Set `DATABASE_URL` to a real Postgres instance, `ALLOWED_ORIGINS` to your deployed frontend's origin, `ENV=production`.
 - Provide the Firebase service account via your host's secret-file mechanism (don't bake it into the image).
