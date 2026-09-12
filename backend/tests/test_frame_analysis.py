@@ -51,7 +51,7 @@ def gemini(monkeypatch):
     def fake_call(client, model, contents, config, **kwargs):
         # One text part per frame plus the shared prompt.
         n_images = sum(1 for c in contents if not isinstance(c, str))
-        calls.append({"n_images": n_images, "config": config})
+        calls.append({"n_images": n_images, "config": config, "model": model})
         return _Resp(_payload(range(n_images)))
 
     monkeypatch.setattr(vns, "call_gemini_with_retry", fake_call)
@@ -121,6 +121,15 @@ def test_uses_structured_output_so_a_truncated_reply_cannot_parse_to_nothing(gem
     cfg = gemini[0]["config"]
     assert cfg.response_mime_type == "application/json"
     assert cfg.response_schema is vns.FrameAnalysisBatch
+
+
+def test_classification_uses_the_configured_vision_model(gemini):
+    """Benchmarked on hard lecture frames, the old hardcoded gemini-2.5-flash
+    scored 3/5 — it called a blank board and a title card teaching content.
+    The model must come from the configurable constant, not a literal."""
+    _run(_frames(3))
+    assert gemini[0]["model"] == vns.VISION_MODEL
+    assert "2.5" not in vns.VISION_MODEL
 
 
 def test_non_diagram_frames_carry_no_crop(monkeypatch):

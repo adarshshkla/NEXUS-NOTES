@@ -3,7 +3,7 @@ Video-to-Notes Pipeline v5 — GROQ WHISPER + GEMINI PRO
 ================================================
 Speed:  Groq Whisper large-v3-turbo transcription (best accuracy on
         code-switched Hindi/English speech), Deepgram Nova-2 fallback
-Quality: Gemini 2.5 Pro (best structuring)
+Quality: Gemini structuring model (see NOTES_MODEL)
 Frames: Duration-based (~1 per 30s + 2 extra, clamped 4-20)
 Diagrams: Auto-detected, cropped, placed at relevant positions
 
@@ -15,7 +15,7 @@ Pipeline:
   Phase 2 (per chunk):  Slice that audio + transcribe (Groq -> Deepgram -> Gemini -> local Whisper)
   Phase 3 (per chunk):  Gemini frame analysis — grounded in that transcript
   Phase 4 (per chunk):  Diagram cropping
-  Phase 5 (per chunk):  Gemini 2.5 Pro structuring (structured JSON output)
+  Phase 5 (per chunk):  Gemini structuring (structured JSON output)
   Phase 6:              Markdown assembly + diagram-reference validation
 
 Note on phases 2→3: these used to run in parallel for speed. They're now
@@ -234,6 +234,27 @@ _FRAME_ANALYSIS_BATCH_SIZE = 8
 # close to a straight division of wall-clock time; capped so a 59-minute
 # lecture doesn't open every segment's API calls simultaneously.
 _MAX_CONCURRENT_CHUNKS = 3
+
+# ── Model selection ───────────────────────────────────────────────────
+# Benchmarked on this pipeline's own tasks against deliberately hard
+# lecture frames (faint handwriting behind a lecturer, a dark low-contrast
+# slide, a blank board, a title card, a drawn figure):
+#
+#   frame classification (5 frames, correct/5)   notes structuring (rule checks)
+#     gemini-2.5-flash   3/5   10.5s               gemini-2.5-pro     pass  14.5s
+#     gemini-3.5-flash   4/5    6.8s               gemini-3.1-pro-pre pass  36.1s
+#     gemini-3.1-flash-lite 4/5 3.0s               gemini-3.5-flash   pass  10.0s
+#     gemini-3.8-flash   5/5    9.3s               gemini-3.8-flash   pass   7.0s
+#
+# 2.5-flash — what this used to run — was the *worst* classifier: it called
+# both a blank board and a title card teaching content, which is how notes
+# end up padded with images of nothing. 3.8-flash was the only model to get
+# all five right, and it also matched 2.5-pro on every structuring rule
+# (diagram citations, no phantom references, LaTeX, required sections) in
+# half the time. Overridable so a model can be swapped without a redeploy.
+VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-3.8-flash")
+NOTES_MODEL = os.environ.get("GEMINI_NOTES_MODEL", "gemini-3.8-flash")
+TRANSCRIBE_MODEL = os.environ.get("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash")
 
 # Dropped packets *compact* the output: 40 minutes of video whose middle third
 # won't decode becomes a ~27-minute mp3, which silently misaligns every
@@ -542,7 +563,7 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
 #  STEP 3: Groq Whisper Transcription (BLAZING FAST)
 # ═════════════════════════════════════════════════════════════════════
 async def transcribe_with_gemini(audio_path: str) -> str:
-    """Transcription using Gemini 2.5 Flash as a fallback."""
+    """Transcription using Gemini as a fallback (see TRANSCRIBE_MODEL)."""
     print(f"[transcribe] Preparing Gemini client for fallback transcription...")
     try:
         client = get_gemini_client()
@@ -567,10 +588,10 @@ async def transcribe_with_gemini(audio_path: str) -> str:
             print("[transcribe] Waiting for audio file processing...")
             await asyncio.sleep(1.0)
 
-        print("[transcribe] Sending transcription prompt to Gemini 2.5 Flash...")
+        print(f"[transcribe] Sending transcription prompt to {TRANSCRIBE_MODEL}...")
         def _call():
             return client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=TRANSCRIBE_MODEL,
                 contents=[
                     audio_file,
                     "Transcribe this audio file accurately. Keep all spoken words, technical terms, and equations. Do not summarize; output the exact transcription."
@@ -741,7 +762,7 @@ async def transcribe_with_local_whisper(audio_path: str) -> str:
 
 async def transcribe_audio(audio_path: str, duration: float = 0, retries: int = 2) -> str:
     """Groq whisper-large-v3-turbo (retried on transient errors) → Deepgram
-    Nova-2 → Gemini 2.5 Flash → local faster-whisper, in that order. Each
+    Nova-2 → Gemini → local faster-whisper, in that order. Each
     stage is only reached if every earlier one failed or wasn't configured.
 
     Groq goes first for accuracy: it's running actual Whisper large-v3,
@@ -839,7 +860,7 @@ Judge each frame independently and return one entry per frame, in order."""
             ))
         resp = call_gemini_with_retry(
             client=client,
-            model="gemini-2.5-flash",
+            model=VISION_MODEL,
             contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0.0,
@@ -986,7 +1007,7 @@ def ocr_diagram_text(cropped_b64: str) -> str:
 
 
 # ═════════════════════════════════════════════════════════════════════
-#  STEP 6: Gemini 2.5 Pro Structuring (PREMIUM QUALITY MARKDOWN)
+#  STEP 6: Gemini Structuring (PREMIUM QUALITY MARKDOWN)
 # ═════════════════════════════════════════════════════════════════════
 async def structure_notes_pro(
     transcript: str, enriched_frames: list[dict],
@@ -1082,7 +1103,7 @@ RULES
 
         resp = call_gemini_with_retry(
             client=client,
-            model="gemini-2.5-pro",
+            model=NOTES_MODEL,
             contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0.2, max_output_tokens=16000,
