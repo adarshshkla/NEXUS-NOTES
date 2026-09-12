@@ -156,6 +156,10 @@ def get_video_duration(video_path: str) -> float:
         out = subprocess.check_output(
             [FFPROBE, "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+            # check_output only captures stdout; without this, ffprobe's
+            # error-level decoder complaints about a damaged file spill
+            # straight into the server log by the thousand.
+            stderr=subprocess.DEVNULL,
             encoding="utf-8", errors="replace"
         ).strip()
         return float(out)
@@ -184,17 +188,124 @@ def compute_max_frames(duration_sec: float) -> int:
 # corruption instead of failing the whole job over it.
 _FFMPEG_RESILIENCE_FLAGS = ["-err_detect", "ignore_err", "-fflags", "+genpts+igndts+discardcorrupt"]
 
+# ffmpeg aborts the whole run (exit 69) once more than `-max_error_rate` of a
+# stream's frames fail to decode — default 2/3. A lecture download whose audio
+# packets are partly garbage therefore killed the entire job even though ffmpeg
+# had already written the salvageable audio to disk. We treat 69 as "degraded,
+# retry and salvage" rather than "failed"; any *other* non-zero code is a real
+# open/read failure (unparseable header, missing file) and still raises.
+_DECODE_ERROR_RATE_EXIT_CODE = 69
 
-def extract_audio(video_path: str, output_path: str) -> str:
-    r = subprocess.run(
-        [FFMPEG, "-y", *_FFMPEG_RESILIENCE_FLAGS, "-i", video_path,
-         "-vn", "-acodec", "libmp3lame",
-         "-ar", "16000", "-ac", "1", "-b:a", "64k",
-         "-threads", "4", "-loglevel", "error", output_path],
+# Below this fraction of the video's duration actually decoding, the audio is
+# noise rather than speech — transcribing it would burn API quota to produce
+# nonsense notes, so say so plainly instead.
+_MIN_RECOVERABLE_AUDIO_RATIO = 0.10
+
+# Dropped packets *compact* the output: 40 minutes of video whose middle third
+# won't decode becomes a ~27-minute mp3, which silently misaligns every
+# downstream 15-minute chunk boundary and every diagram-to-transcript
+# correspondence. aresample fills the undecodable gaps with silence instead,
+# so the extracted audio always lines up with the original timeline.
+_TIMELINE_ALIGN_FILTER = ["-af", "aresample=async=1:first_pts=0"]
+
+
+class AudioTooCorruptedError(RuntimeError):
+    """The video's audio track can't be decoded well enough to be worth
+    transcribing — distinct from ffmpeg failing to read the file at all."""
+
+
+def _audio_extract_cmd(video_path: str, output_path: str, *,
+                       max_error_rate: Optional[str] = None,
+                       align_timeline: bool = True) -> list:
+    # -loglevel belongs with the global options, before -i: placed after the
+    # input it doesn't suppress the demuxer/decoder chatter emitted while the
+    # input is being opened, which on a damaged file is exactly the thousands
+    # of lines we're trying not to drown the real error in.
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *_FFMPEG_RESILIENCE_FLAGS]
+    if max_error_rate:
+        cmd += ["-max_error_rate", max_error_rate]
+    cmd += ["-i", video_path, "-vn"]
+    if align_timeline:
+        cmd += _TIMELINE_ALIGN_FILTER
+    cmd += ["-acodec", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "64k",
+            "-threads", "4", output_path]
+    return cmd
+
+
+def _probe_duration(path: str) -> float:
+    """Duration in seconds, or 0.0 if it can't be read. Unlike
+    get_video_duration this does NOT fall back to a made-up default — callers
+    here are measuring how much audio actually survived, so a guess would be
+    worse than an honest zero."""
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace", timeout=60
+        ).strip()
+        return float(out)
+    except Exception:
+        return 0.0
+
+
+def _run_audio_extract(video_path: str, output_path: str, **kwargs):
+    return subprocess.run(
+        _audio_extract_cmd(video_path, output_path, **kwargs),
         capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
     )
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(r.stderr)}")
+
+
+def extract_audio(video_path: str, output_path: str) -> str:
+    """Extract the full audio track to a 16 kHz mono mp3.
+
+    Tolerates a partly-corrupt source (common with incompletely downloaded
+    lectures): ffmpeg's default behaviour is to abort the entire run once
+    two-thirds of the audio frames fail to decode, which threw away the
+    perfectly good remainder. Here that case is caught and retried with the
+    ceiling lifted so whatever *is* decodable gets salvaged — and if barely
+    anything decodes, it raises AudioTooCorruptedError with an explanation a
+    user can act on rather than a wall of ffmpeg decoder internals.
+    """
+    r = _run_audio_extract(video_path, output_path)
+    if r.returncode == 0:
+        return output_path
+
+    err_out = (r.stderr + "\n" + r.stdout).strip()
+
+    if r.returncode != _DECODE_ERROR_RATE_EXIT_CODE:
+        # Couldn't read the input at all — nothing to salvage.
+        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err_out)}")
+
+    # Measure how much audio genuinely decodes before deciding it's usable.
+    # Done without the timeline filter on purpose: silence-padding would
+    # report the full duration no matter how little really survived.
+    print("[audio] Decode errors exceeded ffmpeg's default ceiling — measuring how much audio is recoverable...")
+    probe_path = output_path + ".probe.mp3"
+    try:
+        _run_audio_extract(video_path, probe_path, max_error_rate="1.0", align_timeline=False)
+        recovered = _probe_duration(probe_path)
+    finally:
+        try: os.unlink(probe_path)
+        except Exception: pass
+
+    expected = get_video_duration(video_path)
+    ratio = (recovered / expected) if expected > 0 else 0.0
+
+    if ratio < _MIN_RECOVERABLE_AUDIO_RATIO:
+        raise AudioTooCorruptedError(
+            f"This video's audio track is too damaged to transcribe — only "
+            f"{recovered:.0f}s of {expected:.0f}s ({ratio:.0%}) could be decoded. "
+            f"That usually means the file was downloaded incompletely, or the "
+            f"downloader merged the audio and video streams incorrectly. "
+            f"Re-download or re-export the video and try again."
+        )
+
+    print(f"[audio] Salvaging partially-corrupt audio: {recovered:.0f}s of {expected:.0f}s ({ratio:.0%}) decodable.")
+    r2 = _run_audio_extract(video_path, output_path, max_error_rate="1.0")
+    if r2.returncode != 0:
+        err2 = (r2.stderr + "\n" + r2.stdout).strip()
+        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err2)}")
     return output_path
 
 
@@ -214,12 +325,13 @@ def slice_audio_chunk(source_audio_path: str, output_path: str, start_t: float, 
     re-encoding from scratch each time.
     """
     r = subprocess.run(
-        [FFMPEG, "-y", "-ss", str(start_t), "-t", str(duration_t), "-i", source_audio_path,
+        [FFMPEG, "-y", "-hide_banner", "-ss", str(start_t), "-t", str(duration_t), "-i", source_audio_path,
          "-acodec", "copy", "-loglevel", "error", output_path],
         capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace"
     )
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio slice failed: {_ffmpeg_error_tail(r.stderr)}")
+        err_out = (r.stderr + "\n" + r.stdout).strip()
+        raise RuntimeError(f"ffmpeg audio slice failed: {_ffmpeg_error_tail(err_out)}")
     return output_path
 
 
@@ -251,7 +363,7 @@ def extract_keyframes(video_path: str, max_frames: int = 0) -> list[dict]:
     if max_frames <= 0:
         max_frames = compute_max_frames(duration)
 
-    print(f"[keyframes] {duration:.0f}s video → up to {max_frames} frames")
+    print(f"[keyframes] {duration:.0f}s video -> up to {max_frames} frames")
 
     results      = []
     prev_hist    = None
@@ -895,7 +1007,7 @@ async def process_video(
                 retry. Kept side-effect-free w.r.t. the outer accumulator
                 lists so a failed attempt can be retried cleanly."""
                 detail_msg = f"⚡ Processing chunk {c_idx+1}/{num_chunks} ({start_t:.0f}s - {end_t:.0f}s)..."
-                print(f"[pipeline] {detail_msg}")
+                print(f"[pipeline] Processing chunk {c_idx+1}/{num_chunks} ({start_t:.0f}s - {end_t:.0f}s)...")
                 _update_job(job_id, "transcribing", int(20 + (c_idx / num_chunks) * 60), detail_msg)
 
                 chunk_raw_frames = [f for f in all_raw_frames if start_t <= f['time'] < end_t]

@@ -14,7 +14,15 @@ import subprocess
 
 import pytest
 
-from services.video_notes_service import FFMPEG, _ffmpeg_error_tail, extract_audio, slice_audio_chunk
+from services.video_notes_service import (
+    FFMPEG,
+    AudioTooCorruptedError,
+    _ffmpeg_error_tail,
+    _probe_duration,
+    extract_audio,
+    get_video_duration,
+    slice_audio_chunk,
+)
 
 
 def _ffmpeg_available() -> bool:
@@ -138,6 +146,83 @@ def test_extract_then_slice_produces_correct_chunks(clean_video, tmp_path):
     chunk1 = slice_audio_chunk(full_audio, str(tmp_path / "c1.mp3"), 10, 10)
     assert os.path.getsize(chunk0) > 0
     assert os.path.getsize(chunk1) > 0
+
+
+def _corrupt_mdat(source_path: str, out_path: str, *, every_nth_byte: int, seed: int) -> str:
+    """Corrupt the media payload (mdat) while leaving the container header
+    intact — the file still opens and reports its duration, but its packets
+    decode to garbage. `every_nth_byte` controls severity."""
+    with open(source_path, "rb") as f:
+        data = bytearray(f.read())
+
+    i = 0
+    mdat_start = mdat_size = None
+    while i < len(data) - 8:
+        size = int.from_bytes(data[i:i + 4], "big")
+        if data[i + 4:i + 8] == b"mdat":
+            mdat_start, mdat_size = i, size
+            break
+        if size < 8:
+            break
+        i += size
+    assert mdat_start is not None, "test fixture video has no mdat box to corrupt"
+
+    rng = random.Random(seed)
+    for idx in range(mdat_start + 8, mdat_start + mdat_size, every_nth_byte):
+        data[idx] = rng.randint(0, 255)
+
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return out_path
+
+
+@pytest.fixture
+def severely_corrupted_audio_video(clean_video):
+    """Nearly every audio frame undecodable — ffmpeg's own decode-error-rate
+    ceiling (default 2/3) trips on this, which is exactly what aborted a real
+    user's 41-minute lecture mid-pipeline."""
+    return _corrupt_mdat(clean_video, clean_video.replace("clean.mp4", "aac_severe.mp4"),
+                         every_nth_byte=12, seed=5)
+
+
+@pytest.fixture
+def mildly_corrupted_audio_video(clean_video):
+    """Scattered bad packets — the common, genuinely recoverable case."""
+    return _corrupt_mdat(clean_video, clean_video.replace("clean.mp4", "aac_mild.mp4"),
+                         every_nth_byte=600, seed=11)
+
+
+@needs_ffmpeg
+def test_partially_corrupt_audio_is_salvaged_instead_of_failing_the_job(mildly_corrupted_audio_video, tmp_path):
+    """ffmpeg aborts the entire run once >2/3 of frames fail to decode, which
+    threw away the good remainder. Ordinary scattered corruption must still
+    produce usable audio."""
+    out = extract_audio(mildly_corrupted_audio_video, str(tmp_path / "salvaged.mp3"))
+    assert _probe_duration(out) > 0
+
+
+@needs_ffmpeg
+def test_salvaged_audio_keeps_the_original_timeline(mildly_corrupted_audio_video, tmp_path):
+    """Dropped packets compact the output, which would silently shift every
+    downstream 15-minute chunk boundary and misalign diagrams against the
+    transcript. Undecodable gaps must be silence-filled, not removed."""
+    source_duration = get_video_duration(mildly_corrupted_audio_video)
+    out = extract_audio(mildly_corrupted_audio_video, str(tmp_path / "aligned.mp3"))
+    assert _probe_duration(out) == pytest.approx(source_duration, abs=1.0)
+
+
+@needs_ffmpeg
+def test_unrecoverable_audio_raises_an_actionable_error(severely_corrupted_audio_video, tmp_path):
+    """When almost nothing decodes, transcribing it would burn API quota to
+    produce nonsense. Say what's wrong and what to do instead."""
+    with pytest.raises(AudioTooCorruptedError) as exc_info:
+        extract_audio(severely_corrupted_audio_video, str(tmp_path / "doomed.mp3"))
+
+    message = str(exc_info.value)
+    assert "too damaged to transcribe" in message
+    assert "Re-download" in message
+    # It should quantify the damage rather than just asserting it.
+    assert "%" in message
 
 
 @needs_ffmpeg
