@@ -50,6 +50,14 @@ python -m pytest tests/
 
 The frontend has one standalone check for the SSE parser: `npx tsx src/lib/sse.selftest.mts`.
 
+## Swapping AI providers
+
+Notes generation runs through an ordered fallback chain (`services/llm_router.py`), set with `NOTES_PROVIDER_CHAIN` — default `gemini,groq`. The first provider with a usable key handles the request; if it fails, the next takes over, so one vendor being down degrades quality instead of failing the job. Gemini, Groq, Anthropic, OpenAI and OpenRouter are supported; adding one is a key plus its name in the chain, no code change. Each provider's model is overridable (`NEXUS_GROQ_MODEL`, etc.).
+
+Gemini stays the default primary because it's the only provider in the chain that also receives the **cropped diagram images**, so it reads formulas straight off the board rather than trusting OCR text — text-only providers are a genuine fallback, not an equal substitute. Defaults were chosen by benchmarking this pipeline's own tasks against deliberately hard lecture frames; the numbers are recorded in `llm_router.py` and `video_notes_service.py` rather than left to taste.
+
+**Frame classification is vision-only**, so it needs a multimodal provider (Gemini today; Groq's account has no vision model).
+
 ## Dependencies
 
 `requirements.in` lists the direct dependencies — edit that one. `requirements.txt` is a full lock (every transitive package pinned) frozen from a verified install inside `python:3.11-slim`; its header has the regeneration command. Unpinned, pip resolved a different set inside Docker than local dev had and the image failed to build, so the lock is what the image installs.

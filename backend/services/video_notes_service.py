@@ -59,6 +59,7 @@ from pydantic import BaseModel
 
 _executor = ThreadPoolExecutor(max_workers=8)
 from services.gemini_client import get_gemini_client
+from services import llm_router
 from services import object_storage
 # DB-backed (see services/job_store.py) — job state now survives a process
 # restart/redeploy and is visible across replicas, not just held in this
@@ -1013,12 +1014,11 @@ async def structure_notes_pro(
     transcript: str, enriched_frames: list[dict],
     subject: str, topic: str, language: str = "English"
 ) -> dict:
-    """Returns {'title': str, 'markdown': str} via Gemini structured output."""
-    from google import genai
-    from google.genai import types
+    """Returns {'title': str, 'markdown': str}.
 
-    client = get_gemini_client()
-
+    Routed through llm_router, so the notes survive one provider being down
+    (see NOTES_PROVIDER_CHAIN) rather than failing the chunk outright.
+    """
     frame_ctx = "\n".join([
         f"Frame {i} ({f['time']}s): {f['description'] or 'No diagram'} {'[HAS DIAGRAM]' if f['is_diagram'] else ''}"
         + (f"\n  OCR text (ground truth — exact characters read off the image; "
@@ -1086,46 +1086,29 @@ RULES
    them EXACTLY as shown — these are tightly cropped close-ups, so treat
    what's legible in them as ground truth over any paraphrase you'd guess."""
 
-    def _structure():
-        contents = [prompt]
-        for i, f in enumerate(enriched_frames):
-            if f.get('is_diagram'):
-                # Use the tightly-cropped diagram image (not the full raw frame,
-                # which also has the lecturer/background in it) — a cleaner,
-                # zoomed-in image gets more accurate formula/label readings.
-                img_b64 = f.get('cropped_b64') or f.get('b64', '')
-                if not img_b64:
-                    continue
-                contents.append(f"\n[DIAGRAM Frame {i}]:")
-                contents.append(types.Part.from_bytes(
-                    data=base64.b64decode(img_b64), mime_type="image/jpeg"
-                ))
+    # The tightly-cropped diagram images (not the full raw frames, which also
+    # carry the lecturer and background) — a cleaner, zoomed-in image gets
+    # more accurate formula/label readings. Only providers that accept images
+    # receive these; a text-only fallback still has the OCR text and frame
+    # descriptions embedded in the prompt above.
+    diagram_images = []
+    for f in enriched_frames:
+        if not f.get('is_diagram'):
+            continue
+        img_b64 = f.get('cropped_b64') or f.get('b64', '')
+        if img_b64:
+            diagram_images.append(base64.b64decode(img_b64))
 
-        resp = call_gemini_with_retry(
-            client=client,
-            model=NOTES_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                temperature=0.2, max_output_tokens=16000,
-                response_mime_type="application/json",
-                response_schema=ChunkNotes,
-            )
+    def _structure():
+        data, provider = llm_router.generate_json(
+            prompt, diagram_images,
+            max_tokens=16000, temperature=0.2,
+            response_schema=ChunkNotes,
         )
-        try:
-            data = json.loads(resp.text)
-            return {"title": data.get("title", topic), "markdown": data.get("markdown", "")}
-        except Exception:
-            # Defense in depth: structured output should always be valid JSON,
-            # but if a retried/older model response ever isn't, salvage what
-            # we can rather than losing the whole chunk.
-            txt = resp.text.strip()
-            txt = re.sub(r'^```(?:json)?\s*', '', txt)
-            txt = re.sub(r'\s*```$', '', txt)
-            try:
-                data = json.loads(txt)
-                return {"title": data.get("title", topic), "markdown": data.get("markdown", "")}
-            except Exception:
-                return {"title": topic, "markdown": txt}
+        markdown = data.get("markdown", "")
+        if not markdown:
+            raise RuntimeError(f"{provider} returned no markdown for this chunk")
+        return {"title": data.get("title") or topic, "markdown": markdown}
 
     return await asyncio.get_event_loop().run_in_executor(_executor, _structure)
 
