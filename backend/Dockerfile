@@ -10,21 +10,23 @@ FROM python:3.11-slim
 
 # ffmpeg        — audio/keyframe extraction (video_notes_service.py)
 # tesseract-ocr — OCR ground-truth pass on cropped diagrams (ocr_diagram_text)
-# libgl1, libglib2.0-0 — common runtime deps pulled in by opencv-python-headless
-#                        and Pillow's image codecs even in headless mode
+# libglib2.0-0  — runtime dep of opencv-python-headless
 # curl          — used by the HEALTHCHECK below
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         tesseract-ocr \
-        libgl1 \
         libglib2.0-0 \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Separate layer so `pip install` is only re-run when requirements.txt
-# actually changes, not on every code edit.
+# requirements.txt is a full lock — every transitive package pinned, frozen
+# from a verified build. requirements.in lists the direct dependencies; edit
+# that, then regenerate the lock. An unpinned requirements.txt is what broke
+# this build: pip's resolver on Linux drifted away from the versions local
+# dev used and landed on a package that couldn't install. Separate layer so
+# this only re-runs when the lock changes, not on every code edit.
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

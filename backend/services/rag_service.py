@@ -1,7 +1,6 @@
 import os
 import chromadb
 from chromadb.config import Settings
-import google.generativeai as genai
 
 # Setup ChromaDB client (local persistent DB)
 CHROMA_DATA_PATH = os.path.join(os.path.dirname(__file__), "chroma_data")

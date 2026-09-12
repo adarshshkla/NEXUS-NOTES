@@ -38,6 +38,24 @@ npm run dev
 ```
 Runs on `http://localhost:3000`.
 
+## Tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest tests/
+```
+
+68 tests, all offline — auth runs through FastAPI dependency overrides and the AI providers are mocked, so nothing hits a real API or costs anything. They cover per-user isolation (notes, video jobs, review logs), the DB-backed job store, upload size limits, SSRF rejection on PDF-URL import, the streaming endpoints' SSE contract, and the transcription fallback order.
+
+The frontend has one standalone check for the SSE parser: `npx tsx src/lib/sse.selftest.mts`.
+
+## Dependencies
+
+`requirements.in` lists the direct dependencies — edit that one. `requirements.txt` is a full lock (every transitive package pinned) frozen from a verified install inside `python:3.11-slim`; its header has the regeneration command. Unpinned, pip resolved a different set inside Docker than local dev had and the image failed to build, so the lock is what the image installs.
+
+Two libraries are imported by the code but deliberately left out, each degrading gracefully: `marker-pdf` (OCR fallback for scanned PDFs — multi-GB models) and `chromadb` (Vandana chat's retrieval — its knowledge base is a few seeded placeholder docs).
+
 ## Deploying
 
 - Build the backend from `backend/Dockerfile` (not a native Python buildpack — it won't have `ffmpeg`/`tesseract-ocr`).

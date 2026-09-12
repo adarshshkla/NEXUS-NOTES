@@ -1,0 +1,54 @@
+# Direct dependencies of the backend — the file to edit by hand.
+# requirements.txt is the full pinned lock generated from this file; its
+# header explains how to regenerate it. Every package below is imported by
+# app code (main.py, database.py, services/).
+
+# Web / API
+fastapi
+uvicorn
+pydantic
+python-multipart        # FastAPI File/Form uploads
+python-dotenv
+requests
+
+# Database
+SQLAlchemy
+psycopg2-binary         # Postgres driver, selected via DATABASE_URL
+
+# Auth
+firebase-admin
+
+# AI providers
+google-genai
+groq
+
+# Video-to-notes pipeline
+faster-whisper>=1.1     # local transcription fallback; >=1.1 accepts av versions that ship Linux wheels
+opencv-python-headless  # keyframe extraction
+Pillow
+pytesseract             # needs the tesseract-ocr system package (see Dockerfile)
+boto3                   # optional S3-compatible object storage
+
+# Canvas AI "local experts" (solve / graph / forecast / revision plan)
+sympy
+matplotlib
+numpy
+pandas
+prophet
+scikit-learn
+
+# PDF import (fast text-layer path)
+pypdfium2
+
+# Text-to-speech
+gtts
+
+# Deliberately NOT listed:
+# - chromadb: services/rag_service.py (Vandana chat retrieval) imports it, but
+#   vandana_chat treats RAG as optional and works without it. Adding it costs
+#   image size, and its knowledge base is currently 3 seeded placeholder docs.
+# - marker-pdf: the scanned-PDF OCR fallback in main.py; pulls multi-GB models.
+# - torch, torchvision, transformers, diffusers, accelerate, keybert,
+#   sentencepiece, sacremoses, soundfile, pix2tex: imported by nothing in the
+#   app. pix2tex also pins tokenizers==0.12.1, which conflicts with any
+#   modern faster-whisper.

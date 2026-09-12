@@ -5,17 +5,7 @@ import base64
 from google import genai
 from google.genai import types
 from models import NexusPayload
-from services.model_manager import ModelManager
 from services.gemini_client import get_gemini_client
-
-# Global singleton with increased capacity (5) for better performance on NVIDIA GPUs
-model_manager = ModelManager(max_capacity=5)
-import torch
-
-# Global GPU Optimizations for NVIDIA RTX
-if torch.cuda.is_available():
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
 
 # Local Experts
 import matplotlib
@@ -25,7 +15,6 @@ import sympy as sp
 import numpy as np
 import pandas as pd
 
-@torch.inference_mode()
 async def process_action(payload: NexusPayload) -> str:
     # 1. Handle Voice Note Early Return via Whisper
     if payload.action == "transcribe":
@@ -213,11 +202,10 @@ async def process_action(payload: NexusPayload) -> str:
         )
 
     elif payload.action == "fast_local_text":
-        # "Fast" is the real, honest promise here — not "offline"/local-model
-        # (no local model is actually wired in; see model_manager.py, which
-        # is unused infrastructure with no model ever loaded through it).
-        # This delivers on speed with a short, cheap, low-latency Gemini
-        # Flash call instead of claiming a nonexistent offline model.
+        # "Fast" is the real, honest promise here — not "offline"/local-model:
+        # there is no local model in this app. This delivers on speed with a
+        # short, capped, low-latency Gemini Flash call instead of claiming a
+        # nonexistent offline model.
         system_instruction = (
             "Give a short, direct answer — 2-4 sentences or a brief bullet list, no preamble, no fluff. "
             "Prioritize speed and clarity over completeness."
