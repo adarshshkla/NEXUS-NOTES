@@ -31,3 +31,6 @@ backend/services/chroma_data/
 
 # Stray local test fixture.
 backend/temp_test.pdf
+
+# Local scratch/debug scripts (hardcoded paths, mocked keys)
+backend/test_pipeline_local.py
