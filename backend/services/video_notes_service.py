@@ -188,13 +188,16 @@ def compute_max_frames(duration_sec: float) -> int:
 # corruption instead of failing the whole job over it.
 _FFMPEG_RESILIENCE_FLAGS = ["-err_detect", "ignore_err", "-fflags", "+genpts+igndts+discardcorrupt"]
 
-# ffmpeg aborts the whole run (exit 69) once more than `-max_error_rate` of a
-# stream's frames fail to decode — default 2/3. A lecture download whose audio
-# packets are partly garbage therefore killed the entire job even though ffmpeg
-# had already written the salvageable audio to disk. We treat 69 as "degraded,
-# retry and salvage" rather than "failed"; any *other* non-zero code is a real
-# open/read failure (unparseable header, missing file) and still raises.
-_DECODE_ERROR_RATE_EXIT_CODE = 69
+# ffmpeg aborts the whole run once more than `-max_error_rate` of a stream's
+# frames fail to decode (default 2/3), so a lecture download with damaged audio
+# killed the job even though the salvageable audio was already written to disk.
+#
+# Deliberately NOT keyed on the exit code: ffmpeg reports these through a mix
+# of documented codes (69) and raw AVERROR values, which on Windows surface as
+# huge unsigned ints (a real truncated upload here exited 4294967274, i.e.
+# -22/EINVAL). The salvage pass frequently exits non-zero too while still
+# producing perfectly good audio. What actually decoded is the only signal
+# worth trusting, so every failure path below measures it.
 
 # Below this fraction of the video's duration actually decoding, the audio is
 # noise rather than speech — transcribing it would burn API quota to produce
@@ -207,6 +210,15 @@ _MIN_RECOVERABLE_AUDIO_RATIO = 0.10
 # correspondence. aresample fills the undecodable gaps with silence instead,
 # so the extracted audio always lines up with the original timeline.
 _TIMELINE_ALIGN_FILTER = ["-af", "aresample=async=1:first_pts=0"]
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Human-readable length — "41 minutes" for a lecture, "45s" for a clip.
+    Rounding a 20-second file to "0 minutes" makes an error message look
+    broken, which undermines the one job that message has."""
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    return f"{seconds / 60:.0f} minutes"
 
 
 class AudioTooCorruptedError(RuntimeError):
@@ -273,14 +285,10 @@ def extract_audio(video_path: str, output_path: str) -> str:
 
     err_out = (r.stderr + "\n" + r.stdout).strip()
 
-    if r.returncode != _DECODE_ERROR_RATE_EXIT_CODE:
-        # Couldn't read the input at all — nothing to salvage.
-        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err_out)}")
-
-    # Measure how much audio genuinely decodes before deciding it's usable.
-    # Done without the timeline filter on purpose: silence-padding would
-    # report the full duration no matter how little really survived.
-    print("[audio] Decode errors exceeded ffmpeg's default ceiling — measuring how much audio is recoverable...")
+    # Measure how much audio genuinely decodes before calling this a failure.
+    # Done without the timeline filter on purpose: silence-padding would report
+    # the full duration no matter how little really survived.
+    print("[audio] Extraction reported an error — measuring how much audio is actually recoverable...")
     probe_path = output_path + ".probe.mp3"
     try:
         _run_audio_extract(video_path, probe_path, max_error_rate="1.0", align_timeline=False)
@@ -289,23 +297,30 @@ def extract_audio(video_path: str, output_path: str) -> str:
         try: os.unlink(probe_path)
         except Exception: pass
 
+    if recovered <= 0:
+        # Nothing decoded at all — a genuine open/read failure, so report
+        # ffmpeg's own reason rather than inventing a friendlier one.
+        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err_out)}")
+
     expected = get_video_duration(video_path)
     ratio = (recovered / expected) if expected > 0 else 0.0
 
     if ratio < _MIN_RECOVERABLE_AUDIO_RATIO:
         raise AudioTooCorruptedError(
-            f"This video's audio track is too damaged to transcribe — only "
-            f"{recovered:.0f}s of {expected:.0f}s ({ratio:.0%}) could be decoded. "
-            f"That usually means the file was downloaded incompletely, or the "
-            f"downloader merged the audio and video streams incorrectly. "
-            f"Re-download or re-export the video and try again."
+            f"This video has only {_fmt_duration(recovered)} of usable audio but claims "
+            f"to be {_fmt_duration(expected)} long — just {ratio:.0%} of it can be decoded. "
+            f"That almost always means the download was interrupted or incomplete: the "
+            f"file's header describes the full lecture while most of the media data is "
+            f"missing. Re-download the video (letting it finish completely) and upload "
+            f"it again."
         )
 
     print(f"[audio] Salvaging partially-corrupt audio: {recovered:.0f}s of {expected:.0f}s ({ratio:.0%}) decodable.")
-    r2 = _run_audio_extract(video_path, output_path, max_error_rate="1.0")
-    if r2.returncode != 0:
-        err2 = (r2.stderr + "\n" + r2.stdout).strip()
-        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err2)}")
+    _run_audio_extract(video_path, output_path, max_error_rate="1.0")
+    # The salvage pass routinely exits non-zero while still writing good audio,
+    # so judge it by its output, not its status code.
+    if _probe_duration(output_path) <= 0:
+        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(err_out)}")
     return output_path
 
 

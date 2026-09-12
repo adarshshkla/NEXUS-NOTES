@@ -219,10 +219,14 @@ def test_unrecoverable_audio_raises_an_actionable_error(severely_corrupted_audio
         extract_audio(severely_corrupted_audio_video, str(tmp_path / "doomed.mp3"))
 
     message = str(exc_info.value)
-    assert "too damaged to transcribe" in message
-    assert "Re-download" in message
-    # It should quantify the damage rather than just asserting it.
+    # Assert on what the message must accomplish, not its exact phrasing:
+    # quantify the damage, and say what to do about it.
     assert "%" in message
+    assert "decoded" in message
+    assert "Re-download" in message
+    # A short fixture must not render as "0 minutes long" — that reads like
+    # the error itself is broken.
+    assert "0 minutes" not in message
 
 
 @needs_ffmpeg
