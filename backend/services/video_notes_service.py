@@ -970,6 +970,7 @@ def crop_diagram(frame: dict) -> str:
 
 
 _tesseract_configured = False
+_ocr_warning_shown = False
 
 
 def ocr_diagram_text(cropped_b64: str) -> str:
@@ -1003,7 +1004,19 @@ def ocr_diagram_text(cropped_b64: str) -> str:
         text = pytesseract.image_to_string(img)
         return text.strip()
     except Exception as e:
-        print(f"[ocr] Skipped (unavailable or failed): {e}")
+        # Once per process, not once per diagram: a lecture with 30 boards
+        # otherwise prints 30 identical lines, which is how a genuinely
+        # missing dependency reads as background noise instead of a finding.
+        global _ocr_warning_shown
+        if not _ocr_warning_shown:
+            _ocr_warning_shown = True
+            hint = ""
+            if "not installed" in str(e) or "not in your PATH" in str(e):
+                hint = (" Notes will still generate, but formulas fall back to the vision "
+                        "model's reading with no ground truth to check against. Install it: "
+                        "Windows -> https://github.com/UB-Mannheim/tesseract/wiki, "
+                        "Linux/Docker -> apt-get install tesseract-ocr (the image already does).")
+            print(f"[ocr] Unavailable — diagram text extraction is OFF for this run: {e}{hint}")
         return ""
 
 
