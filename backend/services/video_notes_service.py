@@ -1,14 +1,14 @@
 """
-Video-to-Notes Pipeline v5 — GROQ + GEMINI PRO
+Video-to-Notes Pipeline v5 — DEEPGRAM + GEMINI PRO
 ================================================
-Speed:  Groq Whisper (2-3s transcription)
+Speed:  Deepgram Nova-2 transcription, Groq Whisper fallback
 Quality: Gemini 2.5 Pro (best structuring)
 Frames: Duration-based (~1 per 30s + 2 extra, clamped 4-20)
 Diagrams: Auto-detected, cropped, placed at relevant positions
 
 Pipeline:
   Phase 1:             Audio extraction + Keyframe extraction (parallel)
-  Phase 2:             Groq Whisper transcription
+  Phase 2:             Transcription (Deepgram -> Groq -> Gemini -> local Whisper)
   Phase 3:             Gemini frame analysis — grounded in that transcript
   Phase 4:             Diagram cropping
   Phase 5:             Gemini 2.5 Pro structuring (structured JSON output)
@@ -336,6 +336,49 @@ def _is_transient_transcribe_error(e: Exception) -> bool:
     ])
 
 
+def _transcribe_with_deepgram_sync(audio_path: str, api_key: str) -> str:
+    import mimetypes
+    import requests
+
+    content_type, _ = mimetypes.guess_type(audio_path)
+    headers = {"Authorization": f"Token {api_key}"}
+    # Only set it for a type Python is confident is audio (e.g. audio/mpeg for
+    # the .mp3 chunks this pipeline produces). .webm — voice notes' format —
+    # guesses as video/webm even for audio-only content, which would mislabel
+    # it to Deepgram; omitting the header there lets Deepgram auto-detect,
+    # matching how this call already worked before this Content-Type existed.
+    if content_type and content_type.startswith("audio/"):
+        headers["Content-Type"] = content_type
+
+    with open(audio_path, "rb") as f:
+        resp = requests.post(
+            "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true",
+            headers=headers,
+            data=f,
+            timeout=30,
+        )
+    resp.raise_for_status()
+    result = resp.json()
+    text = (
+        result.get("results", {})
+        .get("channels", [{}])[0]
+        .get("alternatives", [{}])[0]
+        .get("transcript", "")
+    )
+    if not text.strip():
+        raise RuntimeError("Deepgram returned an empty transcript.")
+    return text.strip()
+
+
+async def _transcribe_with_deepgram_once(audio_path: str, api_key: str) -> str:
+    """Deepgram's pre-recorded Nova-2 model — currently the fastest and most
+    accurate of the providers wired in here, and the one with the largest
+    free-tier credit. Kept as a plain HTTP call (via `requests`, already a
+    dependency) rather than pulling in Deepgram's SDK for one endpoint."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(_executor, _transcribe_with_deepgram_sync, audio_path, api_key)
+
+
 async def _transcribe_with_groq_once(audio_path: str, duration: float, groq_key: str) -> str:
     """Single attempt, no retry/fallback logic — that lives in the caller."""
     from groq import Groq
@@ -428,10 +471,26 @@ async def transcribe_with_local_whisper(audio_path: str) -> str:
     return await loop.run_in_executor(_executor, _transcribe_with_local_whisper_sync, audio_path)
 
 
-async def transcribe_with_groq(audio_path: str, duration: float = 0, retries: int = 2) -> str:
-    """Groq whisper-large-v3-turbo (retried on transient errors) → Gemini
-    2.5 Flash → local faster-whisper, in that order. Each stage is only
-    reached if every earlier one failed or wasn't configured."""
+async def transcribe_audio(audio_path: str, duration: float = 0, retries: int = 2) -> str:
+    """Deepgram Nova-2 → Groq whisper-large-v3-turbo (retried on transient
+    errors) → Gemini 2.5 Flash → local faster-whisper, in that order. Each
+    stage is only reached if every earlier one failed or wasn't configured.
+
+    Deepgram goes first: it's been the fastest and most reliable of the
+    three hosted providers in practice, and Groq in particular has had
+    outages independent of anything in this codebase — that's exactly the
+    failure mode this chain exists to route around."""
+    deepgram_key = os.environ.get("DEEPGRAM_API_KEY")
+    deepgram_configured = deepgram_key and deepgram_key.strip() and not deepgram_key.strip().startswith("your_")
+
+    if deepgram_configured:
+        try:
+            return await _transcribe_with_deepgram_once(audio_path, deepgram_key)
+        except Exception as e:
+            print(f"[transcribe] Deepgram failed: {e}. Falling back to Groq...")
+    else:
+        print("[transcribe] Deepgram API key is missing. Falling back to Groq...")
+
     groq_key = os.environ.get("GROQ_API_KEY")
     groq_configured = groq_key and groq_key.strip() and groq_key.strip() != "your_key_here"
 
@@ -766,7 +825,7 @@ async def process_video(
                 # Transcribe FIRST — frame analysis is grounded in the transcript
                 # (see module docstring), so it can no longer run concurrently
                 # with transcription the way it used to.
-                transcript_text = await transcribe_with_groq(audio_chunk_path, cur_duration)
+                transcript_text = await transcribe_audio(audio_chunk_path, cur_duration)
 
                 try: os.unlink(audio_chunk_path)
                 except: pass

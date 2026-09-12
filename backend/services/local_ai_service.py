@@ -29,29 +29,13 @@ async def process_action(payload: NexusPayload) -> str:
                 f.write(aud_bytes)
                 temp_path = f.name
 
-            text = ""
-            try:
-                api_key = os.getenv("DEEPGRAM_API_KEY", "")
-                if not api_key:
-                    raise RuntimeError("Deepgram API key not configured.")
-                import requests
-                url = "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true"
-                headers = {"Authorization": f"Token {api_key}"}
-                with open(temp_path, "rb") as audio:
-                    response = requests.post(url, headers=headers, data=audio, timeout=20)
-                response.raise_for_status()
-                res = response.json()
-                text = res.get('results', {}).get('channels', [{}])[0].get('alternatives', [{}])[0].get('transcript', '')
-                if not text.strip():
-                    raise RuntimeError("Deepgram returned an empty transcript.")
-            except Exception as deepgram_err:
-                # Deepgram missing/failed — fall back to the same resilient
-                # chain the video-notes pipeline uses: Groq Whisper -> Gemini
-                # -> local faster-whisper. Voice notes used to be a single
-                # point of failure on Deepgram alone.
-                print(f"[transcribe] Deepgram unavailable/failed ({deepgram_err}); falling back to Groq/Gemini/local Whisper...")
-                from services.video_notes_service import transcribe_with_groq
-                text = await transcribe_with_groq(temp_path)
+            # Same Deepgram -> Groq -> Gemini -> local Whisper chain the
+            # video-notes pipeline uses (see video_notes_service.transcribe_audio).
+            # Voice notes used to duplicate the Deepgram call here and only
+            # fall back to Groq directly, skipping Deepgram's own retries —
+            # one shared chain means one place to fix when a provider changes.
+            from services.video_notes_service import transcribe_audio
+            text = await transcribe_audio(temp_path)
 
             os.unlink(temp_path)
             return f"### Voice Note Transcription 🎤\n\n{text}"
