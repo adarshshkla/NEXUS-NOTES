@@ -252,6 +252,18 @@ _MAX_CONCURRENT_CHUNKS = 3
 # change, because the two errors are not equal: keeping a duplicate costs
 # ~1100 tokens, dropping a real frame silently loses content from the
 # notes. Only frames that are essentially pixel-identical are discarded.
+# Frames go to the vision model at up to this size. Measured: an image costs
+# a FLAT ~1100 input tokens at every resolution tried, 512x288 through
+# 2560x1440 — the model normalises server-side, so downscaling buys bandwidth
+# and nothing else. Resolution is therefore free, and not free of consequence:
+# on a wide lecture-hall shot where the board fills a fraction of the frame,
+# transcription lost a coefficient at 640px and was complete from 1024px up.
+# The old cap sat exactly on that cliff edge; this leaves headroom for footage
+# shot wider or written smaller than a test fixture, at no token cost. Sharper
+# frames also mean sharper diagram crops, which is what the structuring model
+# reads formulas off.
+_FRAME_MAX_W = 1600
+_FRAME_MAX_H = 1200
 _DUP_THUMB_PX = 128
 _DUPLICATE_FRAME_DELTA = 0.012
 
@@ -560,7 +572,7 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
                     continue
 
             h, w  = frame.shape[:2]
-            scale = min(1024 / w, 768 / h, 1.0)
+            scale = min(_FRAME_MAX_W / w, _FRAME_MAX_H / h, 1.0)
             resized = cv2.resize(frame, (int(w * scale), int(h * scale)))
             _, buf  = cv2.imencode('.jpg', resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
             results.append({
@@ -594,7 +606,7 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
             ok, frame = cap.read()
             if ok:
                 h, w  = frame.shape[:2]
-                scale = min(1024 / w, 768 / h, 1.0)
+                scale = min(_FRAME_MAX_W / w, _FRAME_MAX_H / h, 1.0)
                 resized = cv2.resize(frame, (int(w * scale), int(h * scale)))
                 _, buf  = cv2.imencode('.jpg', resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 results.append({
