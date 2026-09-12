@@ -159,9 +159,20 @@ def test_nexus_stream_attaches_image_when_provided(client, fake_gemini):
 
 
 def test_nexus_stream_quick_answer_enforces_token_cap(client, fake_gemini):
+    """The cap exists so "Fast" is enforced rather than merely requested.
+
+    It must leave room for an actual answer: Gemini bills "thinking" from this
+    same budget, and at the original 300 the model spent ~286 tokens thinking
+    and returned ~10 of answer with finish_reason=MAX_TOKENS — a reply cut off
+    mid-sentence. So the cap stays, with headroom, and thinking is switched off
+    for this path instead.
+    """
     capture, _, _ = fake_gemini
     client.post("/api/nexus/stream", json={"action": "fast_local_text", "text_context": "q"})
-    assert capture["config"].max_output_tokens == 300
+    cfg = capture["config"]
+    assert cfg.max_output_tokens is not None, "Fast must still be capped"
+    assert cfg.max_output_tokens >= 500, "cap must leave room for a complete answer"
+    assert cfg.thinking_config is not None, "thinking must not eat the answer's budget"
 
 
 def test_nexus_stream_other_actions_have_no_token_cap(client, fake_gemini):

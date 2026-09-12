@@ -6,6 +6,7 @@ from google import genai
 from google.genai import types
 from models import NexusPayload
 from services.gemini_client import get_gemini_client
+from services import llm_router
 
 # Local Experts
 import matplotlib
@@ -359,9 +360,12 @@ async def process_action(payload: NexusPayload) -> str:
     # local/offline model behind it.
     gen_config_kwargs = {"system_instruction": system_instruction, "temperature": 0.3}
     if special_mode == "fast_text":
-        gen_config_kwargs["max_output_tokens"] = 300
+        # Thinking is billed from max_output_tokens, so a 300 cap left
+        # ~10 tokens for the actual answer and returned it truncated.
+        gen_config_kwargs["thinking_config"] = llm_router.thinking_off(llm_router.CHAT_MODEL)
+        gen_config_kwargs["max_output_tokens"] = 600
     response = client.models.generate_content(
-        model='gemini-2.5-flash',
+        model=llm_router.CHAT_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(**gen_config_kwargs)
     )

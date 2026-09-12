@@ -23,6 +23,7 @@ from fastapi.responses import StreamingResponse
 from models import NexusPayload
 from services import local_ai_service
 from services import video_notes_service
+from services import llm_router
 from services.firebase_auth import require_user, require_user_qs
 
 load_dotenv()
@@ -746,7 +747,7 @@ async def vandana_chat(req: VandanaChatRequest, uid: str = Depends(require_user)
 
     try:
         completion = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=llm_router.CHAT_MODEL,
             contents=full_prompt
         )
         raw = completion.text.strip() if completion.text else ""
@@ -968,7 +969,7 @@ async def ai_assist(req: AIAssistRequest, uid: str = Depends(require_user)):
 
         try:
             stream = await client.aio.models.generate_content_stream(
-                model="gemini-2.5-flash",
+                model=llm_router.CHAT_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(temperature=0.4, max_output_tokens=2048),
             )
@@ -1062,7 +1063,7 @@ async def canvas_chat(req: CanvasChatRequest, uid: str = Depends(require_user)):
 
         try:
             stream = await client.aio.models.generate_content_stream(
-                model="gemini-2.5-flash",
+                model=llm_router.CHAT_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
@@ -1206,9 +1207,15 @@ async def nexus_stream(req: NexusStreamRequest, uid: str = Depends(require_user)
             if req.action == "fast_local_text":
                 # "Fast" needs to be an enforced cap, not just a prompt
                 # instruction the model might ignore on a verbose day.
-                gen_kwargs["max_output_tokens"] = 300
+                # Thinking is billed from this same budget, so at 300 the
+                # model spent ~286 tokens thinking and returned ~10 of
+                # answer, cut off mid-sentence. Off for this path, with a
+                # cap that has headroom so brevity comes from the prompt
+                # rather than from truncating the reply.
+                gen_kwargs["thinking_config"] = llm_router.thinking_off(llm_router.CHAT_MODEL)
+                gen_kwargs["max_output_tokens"] = 600
             stream = await client.aio.models.generate_content_stream(
-                model="gemini-2.5-flash",
+                model=llm_router.CHAT_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(**gen_kwargs),
             )

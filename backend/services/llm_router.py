@@ -84,6 +84,35 @@ PROVIDERS = {
 }
 
 
+# The model behind the interactive canvas features (assist, canvas chat,
+# Vandana, the nexus action stream). Same benchmark as the video pipeline:
+# 3.8-flash classified hard lecture frames 5/5 where 2.5-flash managed 3/5,
+# and reaches first streamed token faster (1.75s vs 2.23s).
+CHAT_MODEL = os.environ.get("NEXUS_CHAT_MODEL", "gemini-3.8-flash")
+
+
+def thinking_off(model: str = ""):
+    """Thinking config for latency-sensitive, short-answer actions.
+
+    Gemini 2.5+ spends "thinking" tokens out of the SAME max_output_tokens
+    budget as the reply. The canvas "Fast" actions cap that budget at 300 to
+    enforce brevity, which measured as: 286 tokens of thinking, 10 tokens of
+    answer, finish_reason=MAX_TOKENS — users were being handed a sentence cut
+    off mid-word. Turning thinking off leaves the whole budget for the answer
+    (50 chars -> 376) and returns sooner (2.3s -> 1.2s).
+
+    The two knobs are not interchangeable across models: `thinking_level` is
+    rejected outright by 2.5-flash (400 INVALID_ARGUMENT) while `thinking_budget=0`
+    is accepted by both, so the older knob is the safe default and the newer
+    one is used only where it was measured to work and be faster.
+    """
+    from google.genai import types
+
+    if model.startswith("gemini-3"):
+        return types.ThinkingConfig(thinking_level="low")
+    return types.ThinkingConfig(thinking_budget=0)
+
+
 def model_for(spec: ProviderSpec) -> str:
     return os.environ.get(f"NEXUS_{spec.name.upper()}_MODEL", "") or spec.default_model
 
