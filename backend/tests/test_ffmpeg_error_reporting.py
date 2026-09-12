@@ -8,7 +8,25 @@ with a version/build banner, a `configuration:` line that alone runs past
 failure surfaced was just that boilerplate with the actual reason (e.g.
 "No such file or directory") cut off before it ever appeared.
 """
-from services.video_notes_service import _ffmpeg_error_tail
+import os
+import random
+import subprocess
+
+import pytest
+
+from services.video_notes_service import FFMPEG, _ffmpeg_error_tail, extract_audio, slice_audio_chunk
+
+
+def _ffmpeg_available() -> bool:
+    try:
+        return subprocess.run([FFMPEG, "-version"], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
+
+
+# Only the real-ffmpeg integration tests below need this — the pure string-
+# manipulation tests above run anywhere with no ffmpeg dependency at all.
+needs_ffmpeg = pytest.mark.skipif(not _ffmpeg_available(), reason="ffmpeg binary not available in this environment")
 
 _REAL_FFMPEG_STDERR = """ffmpeg version 8.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers
   built with gcc 15.2.0 (Rev11, Built by MSYS2 project)
@@ -49,3 +67,92 @@ def test_falls_back_to_raw_tail_if_every_line_looks_like_banner():
     rather than an empty string."""
     banner_only = "\n".join(_REAL_FFMPEG_STDERR.splitlines()[:8])
     assert _ffmpeg_error_tail(banner_only) != ""
+
+
+# ── Integration tests: real ffmpeg, real files ──────────────────────────
+# These exercise the actual fix end-to-end (not just the string-formatting
+# helper above) against the real production bug: a video whose moov/index
+# atom is corrupted used to make every one of a video's chunks fail
+# identically — extract_audio_chunk re-opened the whole (broken) video for
+# each chunk — burying the real ffmpeg error under thousands of lines of
+# per-packet "[h264 @ ...] Invalid NAL unit size" noise. Fixed by extracting
+# audio once (services/video_notes_service.py's process_video no longer
+# calls a per-chunk extractor at all) and slicing chunks from that clean
+# file instead.
+
+@pytest.fixture
+def clean_video(tmp_path):
+    path = str(tmp_path / "clean.mp4")
+    subprocess.run(
+        [FFMPEG, "-y", "-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=15",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+         "-c:v", "libx264", "-c:a", "aac", "-shortest", "-loglevel", "error", path],
+        capture_output=True, timeout=60,
+    )
+    return path
+
+
+@pytest.fixture
+def moov_corrupted_video(clean_video):
+    """A video whose container index is corrupted but whose header is
+    otherwise well-formed enough to locate — the actual failure mode
+    reproduced from the real incident, not just scattered bit-rot (which
+    the resilience flags on extract_audio already tolerate fine)."""
+    with open(clean_video, "rb") as f:
+        data = bytearray(f.read())
+
+    # Walk top-level boxes to find moov's byte range instead of hardcoding
+    # an offset — robust to whatever exact size this ffmpeg build produces.
+    i = 0
+    moov_start = moov_size = None
+    while i < len(data) - 8:
+        size = int.from_bytes(data[i:i + 4], "big")
+        box = data[i + 4:i + 8]
+        if box == b"moov":
+            moov_start, moov_size = i, size
+            break
+        if size < 8:
+            break
+        i += size
+    assert moov_start is not None, "test fixture video has no moov box to corrupt"
+
+    rng = random.Random(7)
+    for _ in range(150):
+        idx = rng.randint(moov_start + 8, moov_start + moov_size - 1)
+        data[idx] = rng.randint(0, 255)
+
+    corrupted_path = clean_video.replace("clean.mp4", "moov_corrupt.mp4")
+    with open(corrupted_path, "wb") as f:
+        f.write(data)
+    return corrupted_path
+
+
+@needs_ffmpeg
+def test_extract_then_slice_produces_correct_chunks(clean_video, tmp_path):
+    """The new architecture: one extract_audio() call, then slice_audio_chunk()
+    per segment — the happy path process_video() now takes."""
+    full_audio = extract_audio(clean_video, str(tmp_path / "full.mp3"))
+    assert os.path.getsize(full_audio) > 0
+
+    chunk0 = slice_audio_chunk(full_audio, str(tmp_path / "c0.mp3"), 0, 10)
+    chunk1 = slice_audio_chunk(full_audio, str(tmp_path / "c1.mp3"), 10, 10)
+    assert os.path.getsize(chunk0) > 0
+    assert os.path.getsize(chunk1) > 0
+
+
+@needs_ffmpeg
+def test_moov_corruption_fails_once_with_a_clear_error_not_thousands_of_lines(moov_corrupted_video):
+    """This is the actual bug from the real incident: a corrupted container
+    index used to make process_video() re-attempt the same doomed decode
+    for every chunk (each retried up to 3x), burying the real error. Now
+    there's exactly one extraction attempt for the whole video, and its
+    error is short and states the real reason."""
+    with pytest.raises(RuntimeError) as exc_info:
+        extract_audio(moov_corrupted_video, moov_corrupted_video + ".mp3")
+
+    message = str(exc_info.value)
+    # The real, useful reason must be in there...
+    assert "header" in message.lower() or "invalid data" in message.lower()
+    # ...and it must actually be short — not a wall of repeated per-packet
+    # warnings (the -loglevel error flag's whole job).
+    assert message.count("\n") < 15

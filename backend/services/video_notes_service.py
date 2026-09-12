@@ -1,18 +1,22 @@
 """
-Video-to-Notes Pipeline v5 — DEEPGRAM + GEMINI PRO
+Video-to-Notes Pipeline v5 — GROQ WHISPER + GEMINI PRO
 ================================================
-Speed:  Deepgram Nova-2 transcription, Groq Whisper fallback
+Speed:  Groq Whisper large-v3-turbo transcription (best accuracy on
+        code-switched Hindi/English speech), Deepgram Nova-2 fallback
 Quality: Gemini 2.5 Pro (best structuring)
 Frames: Duration-based (~1 per 30s + 2 extra, clamped 4-20)
 Diagrams: Auto-detected, cropped, placed at relevant positions
 
 Pipeline:
-  Phase 1:             Audio extraction + Keyframe extraction (parallel)
-  Phase 2:             Transcription (Deepgram -> Groq -> Gemini -> local Whisper)
-  Phase 3:             Gemini frame analysis — grounded in that transcript
-  Phase 4:             Diagram cropping
-  Phase 5:             Gemini 2.5 Pro structuring (structured JSON output)
-  Phase 6:             Markdown assembly + diagram-reference validation
+  Phase 1:             Keyframe extraction (entire video, once)
+  Phase 1.5:           Full audio extraction (entire video, once — see
+                        extract_audio/slice_audio_chunk for why this isn't
+                        done per-chunk from the original video anymore)
+  Phase 2 (per chunk):  Slice that audio + transcribe (Groq -> Deepgram -> Gemini -> local Whisper)
+  Phase 3 (per chunk):  Gemini frame analysis — grounded in that transcript
+  Phase 4 (per chunk):  Diagram cropping
+  Phase 5 (per chunk):  Gemini 2.5 Pro structuring (structured JSON output)
+  Phase 6:              Markdown assembly + diagram-reference validation
 
 Note on phases 2→3: these used to run in parallel for speed. They're now
 sequential on purpose — frame analysis reads the transcript to judge whether
@@ -22,6 +26,19 @@ chunk for materially better diagram captions/placement.
 """
 
 import os
+
+# Quiets OpenCV's embedded ffmpeg backend (a separate library from the
+# ffmpeg.exe this module shells out to — see _get_ffmpeg_cmd below). Without
+# this, a video with any packet-level corruption can print thousands of
+# lines like "[h264 @ ...] Invalid NAL unit size" straight to this process's
+# stderr during extract_keyframes()'s frame-by-frame decode — harmless on
+# their own (that function already tolerates unreadable frames and falls
+# back to evenly-spaced sampling if too few come through), but voluminous
+# enough that it buried the real pipeline error in one real incident. Must
+# be set before cv2 is imported anywhere, hence right at module top.
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")  # AV_LOG_QUIET
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
 import re
 import json
 import base64
@@ -154,12 +171,26 @@ def compute_max_frames(duration_sec: float) -> int:
 # ═════════════════════════════════════════════════════════════════════
 #  STEP 1: Extract Audio → mp3
 # ═════════════════════════════════════════════════════════════════════
+# Real-world lecture downloads are sometimes bit-rotted or incompletely
+# muxed — a corrupted moov/index or scattered bad packets in the video
+# stream. -err_detect/-fflags tell the demuxer/decoder to skip past
+# corrupt packets instead of aborting the whole extraction; -loglevel
+# error silences the (harmless on their own, but voluminous — thousands
+# of lines on a genuinely bad file) per-packet warnings like "Invalid NAL
+# unit size", so a real fatal error doesn't get lost in that noise. None
+# of this can fix a file whose container header itself won't parse (that
+# is unrecoverable — see the module-level note on process_video), but it
+# does salvage whatever audio is decodable from ordinary mid-stream
+# corruption instead of failing the whole job over it.
+_FFMPEG_RESILIENCE_FLAGS = ["-err_detect", "ignore_err", "-fflags", "+genpts+igndts+discardcorrupt"]
+
+
 def extract_audio(video_path: str, output_path: str) -> str:
     r = subprocess.run(
-        [FFMPEG, "-y", "-i", video_path,
+        [FFMPEG, "-y", *_FFMPEG_RESILIENCE_FLAGS, "-i", video_path,
          "-vn", "-acodec", "libmp3lame",
          "-ar", "16000", "-ac", "1", "-b:a", "64k",
-         "-threads", "4", output_path],
+         "-threads", "4", "-loglevel", "error", output_path],
         capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
     )
     if r.returncode != 0:
@@ -167,17 +198,28 @@ def extract_audio(video_path: str, output_path: str) -> str:
     return output_path
 
 
-def extract_audio_chunk(video_path: str, output_path: str, start_t: float, duration_t: float) -> str:
-    """Extract a specific segment of audio from start_t for duration_t seconds."""
+def slice_audio_chunk(source_audio_path: str, output_path: str, start_t: float, duration_t: float) -> str:
+    """Slices a segment out of an already-extracted mp3 (the one full-length
+    file extract_audio() produced) via stream copy.
+
+    process_video() used to call a per-chunk extract_audio_chunk() that
+    re-opened the *original video* for every chunk — meaning a video whose
+    stream was even mildly corrupted got decoded 3+ times, and a decode
+    that failed on chunk 1 usually failed identically on chunks 2 and 3 for
+    the same reason. Extracting audio once up front and slicing this clean
+    mp3 instead means: one exposure to whatever's wrong with the source
+    video instead of one per chunk, no H.264 decoding at all for the slice
+    step (immune to any video-stream corruption that extract_audio already
+    got past), and it's a stream copy so it's near-instant instead of
+    re-encoding from scratch each time.
+    """
     r = subprocess.run(
-        [FFMPEG, "-y", "-ss", str(start_t), "-t", str(duration_t), "-i", video_path,
-         "-vn", "-acodec", "libmp3lame",
-         "-ar", "16000", "-ac", "1", "-b:a", "64k",
-         "-threads", "4", output_path],
-        capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
+        [FFMPEG, "-y", "-ss", str(start_t), "-t", str(duration_t), "-i", source_audio_path,
+         "-acodec", "copy", "-loglevel", "error", output_path],
+        capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace"
     )
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio chunk failed: {_ffmpeg_error_tail(r.stderr)}")
+        raise RuntimeError(f"ffmpeg audio slice failed: {_ffmpeg_error_tail(r.stderr)}")
     return output_path
 
 
@@ -492,25 +534,20 @@ async def transcribe_with_local_whisper(audio_path: str) -> str:
 
 
 async def transcribe_audio(audio_path: str, duration: float = 0, retries: int = 2) -> str:
-    """Deepgram Nova-2 → Groq whisper-large-v3-turbo (retried on transient
-    errors) → Gemini 2.5 Flash → local faster-whisper, in that order. Each
+    """Groq whisper-large-v3-turbo (retried on transient errors) → Deepgram
+    Nova-2 → Gemini 2.5 Flash → local faster-whisper, in that order. Each
     stage is only reached if every earlier one failed or wasn't configured.
 
-    Deepgram goes first: it's been the fastest and most reliable of the
-    three hosted providers in practice, and Groq in particular has had
-    outages independent of anything in this codebase — that's exactly the
-    failure mode this chain exists to route around."""
-    deepgram_key = os.environ.get("DEEPGRAM_API_KEY")
-    deepgram_configured = deepgram_key and deepgram_key.strip() and not deepgram_key.strip().startswith("your_")
-
-    if deepgram_configured:
-        try:
-            return await _transcribe_with_deepgram_once(audio_path, deepgram_key)
-        except Exception as e:
-            print(f"[transcribe] Deepgram failed: {e}. Falling back to Groq...")
-    else:
-        print("[transcribe] Deepgram API key is missing. Falling back to Groq...")
-
+    Groq goes first for accuracy: it's running actual Whisper large-v3,
+    which handles the code-switched Hindi/English speech typical of an
+    Indian lecture meaningfully better than Deepgram's Nova-2 — Nova-2 is
+    tuned mainly for single-language audio and tends to mangle intra-
+    sentence language switching rather than erroring on it, which is a
+    silent accuracy loss rather than a loud failure. Deepgram is still
+    wired in right after it as the resilient fallback (it's generally
+    faster and was up during a real Groq outage this chain exists to
+    survive) — this order picks accuracy for the common case while still
+    keeping the redundancy for the rare one."""
     groq_key = os.environ.get("GROQ_API_KEY")
     groq_configured = groq_key and groq_key.strip() and groq_key.strip() != "your_key_here"
 
@@ -527,9 +564,20 @@ async def transcribe_audio(audio_path: str, duration: float = 0, retries: int = 
                     await asyncio.sleep(delay)
                     continue
                 break
-        print(f"[transcribe] Groq transcription failed: {last_groq_err}. Falling back to Gemini...")
+        print(f"[transcribe] Groq transcription failed: {last_groq_err}. Falling back to Deepgram...")
     else:
-        print("[transcribe] Groq API key is missing. Using Gemini fallback directly...")
+        print("[transcribe] Groq API key is missing. Falling back to Deepgram...")
+
+    deepgram_key = os.environ.get("DEEPGRAM_API_KEY")
+    deepgram_configured = deepgram_key and deepgram_key.strip() and not deepgram_key.strip().startswith("your_")
+
+    if deepgram_configured:
+        try:
+            return await _transcribe_with_deepgram_once(audio_path, deepgram_key)
+        except Exception as e:
+            print(f"[transcribe] Deepgram failed: {e}. Falling back to Gemini...")
+    else:
+        print("[transcribe] Deepgram API key is missing. Using Gemini fallback directly...")
 
     try:
         return await transcribe_with_gemini(audio_path)
@@ -539,7 +587,7 @@ async def transcribe_audio(audio_path: str, duration: float = 0, retries: int = 
     try:
         return await transcribe_with_local_whisper(audio_path)
     except Exception as e:
-        raise RuntimeError(f"All transcription backends (Groq, Gemini, local Whisper) failed. Last error: {e}") from e
+        raise RuntimeError(f"All transcription backends (Groq, Deepgram, Gemini, local Whisper) failed. Last error: {e}") from e
 
 
 
@@ -813,6 +861,19 @@ async def process_video(
             _update_job(job_id, "extracting_frames", 15,
                         f"✅ {len(all_raw_frames)} frames extracted from {duration:.0f}s video")
 
+            # ── Phase 1.5: Extract the full audio track ONCE ──────────
+            # Chunks used to each re-open the original video and decode past
+            # the same (possibly imperfect) video stream to reach the audio
+            # — meaning a video whose H.264 stream had any corruption paid
+            # for that corruption's risk on every single chunk, and a
+            # decode failure on chunk 1 reliably repeated on chunks 2 and 3
+            # for the identical reason. One extraction, resiliently (see
+            # extract_audio's flags), then chunks slice this clean mp3 —
+            # cheaper, faster, and each chunk no longer touches the video's
+            # video stream at all.
+            full_audio_path = str(work_dir / "full_audio.mp3")
+            await loop.run_in_executor(_executor, extract_audio, video_path, full_audio_path)
+
             # ── Divide processing into 15-minute segments ─────────────
             chunk_dur = 900.0  # 15 minutes
             num_chunks = int(math.ceil(duration / chunk_dur))
@@ -840,7 +901,7 @@ async def process_video(
                 chunk_raw_frames = [f for f in all_raw_frames if start_t <= f['time'] < end_t]
 
                 audio_chunk_path = str(work_dir / f"audio_chunk_{c_idx}.mp3")
-                await loop.run_in_executor(_executor, extract_audio_chunk, video_path, audio_chunk_path, start_t, cur_duration)
+                await loop.run_in_executor(_executor, slice_audio_chunk, full_audio_path, audio_chunk_path, start_t, cur_duration)
 
                 # Transcribe FIRST — frame analysis is grounded in the transcript
                 # (see module docstring), so it can no longer run concurrently
