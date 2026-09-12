@@ -81,6 +81,40 @@ PROVIDERS = {
         base_url="https://openrouter.ai/api/v1",
         default_model="anthropic/claude-sonnet-4.5", supports_images=True,
     ),
+    # ── Cheaper / open-model routes ───────────────────────────────────
+    # All OpenAI-compatible, so they cost nothing but a registry entry.
+    # Unbenchmarked here: no key was available to measure them on this
+    # pipeline's own tasks, so the defaults are each vendor's general
+    # -purpose model and should be treated as a starting point, not a
+    # recommendation. Run the comparison before trusting one with notes.
+    "huggingface": ProviderSpec(
+        # Routes to whichever inference provider serves the model, behind
+        # one HF token — handy for trying open models without an account
+        # per vendor. Model ids are full repo ids ("Qwen/Qwen2.5-VL-7B-Instruct").
+        name="huggingface", kind="openai_compatible", key_env="HF_TOKEN",
+        base_url="https://router.huggingface.co/v1",
+        default_model="Qwen/Qwen2.5-72B-Instruct", supports_images=False,
+    ),
+    "deepseek": ProviderSpec(
+        name="deepseek", kind="openai_compatible", key_env="DEEPSEEK_API_KEY",
+        base_url="https://api.deepseek.com/v1",
+        default_model="deepseek-chat", supports_images=False,
+    ),
+    "together": ProviderSpec(
+        name="together", kind="openai_compatible", key_env="TOGETHER_API_KEY",
+        base_url="https://api.together.xyz/v1",
+        default_model="meta-llama/Llama-3.3-70B-Instruct-Turbo", supports_images=False,
+    ),
+    "cerebras": ProviderSpec(
+        name="cerebras", kind="openai_compatible", key_env="CEREBRAS_API_KEY",
+        base_url="https://api.cerebras.ai/v1",
+        default_model="llama-3.3-70b", supports_images=False,
+    ),
+    "mistral": ProviderSpec(
+        name="mistral", kind="openai_compatible", key_env="MISTRAL_API_KEY",
+        base_url="https://api.mistral.ai/v1",
+        default_model="mistral-large-latest", supports_images=False,
+    ),
 }
 
 

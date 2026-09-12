@@ -236,6 +236,25 @@ _FRAME_ANALYSIS_BATCH_SIZE = 8
 # lecture doesn't open every segment's API calls simultaneously.
 _MAX_CONCURRENT_CHUNKS = 3
 
+# Duplicate detection for keyframes, calibrated rather than guessed. Mean
+# absolute per-pixel difference (0-255) between grayscale thumbnails:
+#
+#   thumbnail   identical   one line of text added
+#      64x64      0.0000            0.0059
+#     128x128     0.0000            0.0357
+#
+# 64x64 is unusable: a whole new line of board writing (0.0059) lands
+# under the noise floor of video compression between visually identical
+# frames (~0.006 measured), so it cannot tell 'nothing happened' from
+# 'the lecturer wrote a line'. 128x128 separates them by ~6x.
+#
+# The threshold sits just above compression noise and far below real
+# change, because the two errors are not equal: keeping a duplicate costs
+# ~1100 tokens, dropping a real frame silently loses content from the
+# notes. Only frames that are essentially pixel-identical are discarded.
+_DUP_THUMB_PX = 128
+_DUPLICATE_FRAME_DELTA = 0.012
+
 # ── Model selection ───────────────────────────────────────────────────
 # Benchmarked on this pipeline's own tasks against deliberately hard
 # lecture frames (faint handwriting behind a lecturer, a dark low-contrast
@@ -483,6 +502,8 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
 
     results      = []
     prev_hist    = None
+    last_kept_thumb = None
+    skipped_duplicates = 0
     min_interval = max(2.0, duration / (max_frames * 2))
     # Never tighter than min_interval, and matches the ~1-frame-per-N-seconds
     # pacing max_frames already assumes, capped at 45s so a long static
@@ -517,6 +538,27 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
         is_periodic_due = (t - last_kf_time) >= max_interval
 
         if is_scene_cut or is_periodic_due:
+            # Every frame kept here costs ~1100 input tokens at the vision
+            # model (measured, and flat regardless of resolution — shrinking
+            # the JPEG saves bandwidth but not a single token). The periodic
+            # backstop above fires on a timer, so a lecturer talking over an
+            # unchanged board for ten minutes yields a string of frames that
+            # are byte-for-byte uninteresting. Drop the ones that are
+            # *visually identical* to the last frame we kept.
+            #
+            # The threshold is deliberately strict: the backstop exists so
+            # that slow incremental board-writing still gets resampled, and
+            # adding a few strokes moves this metric well clear of the cut-off.
+            # This only removes frames where genuinely nothing changed.
+            thumb = cv2.resize(gray, (_DUP_THUMB_PX, _DUP_THUMB_PX))
+            if last_kept_thumb is not None:
+                delta = float(cv2.absdiff(thumb, last_kept_thumb).mean())
+                if delta < _DUPLICATE_FRAME_DELTA:
+                    skipped_duplicates += 1
+                    last_kf_time = t   # don't let the backstop retry instantly
+                    prev_hist = hist.copy()
+                    continue
+
             h, w  = frame.shape[:2]
             scale = min(1024 / w, 768 / h, 1.0)
             resized = cv2.resize(frame, (int(w * scale), int(h * scale)))
@@ -526,6 +568,7 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
                 'width': int(w * scale), 'height': int(h * scale),
                 'time': round(t, 1),
             })
+            last_kept_thumb = thumb
             last_kf_time = t
             if len(results) >= max_frames:
                 break
@@ -533,8 +576,15 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
 
     cap.release()
 
-    # Fallback: evenly-spaced if too few scene changes
-    if len(results) < 4:
+    # Fallback: evenly-spaced if too few scene changes.
+    #
+    # Skipped only when duplicates were removed above. This fallback exists
+    # for a video whose frames never differed enough to trigger a capture;
+    # if the loop DID capture and we then discarded frames for being
+    # pixel-identical, a small count is the correct answer, and re-sampling
+    # evenly would just pay ~1100 tokens each to send those same duplicates
+    # back. A lecture held on one slide legitimately yields one frame.
+    if len(results) < 4 and skipped_duplicates == 0:
         cap   = cv2.VideoCapture(video_path)
         count = min(max_frames, 8)
         step  = max(1, total_frames // count)
@@ -556,6 +606,9 @@ def _extract_keyframes_decode(video_path: str, max_frames: int = 0) -> list[dict
                     break
         cap.release()
 
+    if skipped_duplicates:
+        print(f"[keyframes] Skipped {skipped_duplicates} visually identical frames "
+              f"(~{skipped_duplicates * 1100:,} vision tokens saved).")
     print(f"[keyframes] Got {len(results)} frames")
     return results
 
