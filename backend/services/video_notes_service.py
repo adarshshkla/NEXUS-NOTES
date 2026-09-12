@@ -105,6 +105,26 @@ FFMPEG  = _get_ffmpeg_cmd("ffmpeg")
 FFPROBE = _get_ffmpeg_cmd("ffprobe")
 
 
+_FFMPEG_BANNER_LINE = re.compile(
+    r"^\s*(ffmpeg version|built with|configuration:|lib(av|sw)\w+\s+\d+\.)"
+)
+
+
+def _ffmpeg_error_tail(stderr: str, n: int = 500) -> str:
+    """ffmpeg always opens with a version/build banner (copyright line, `built
+    with ...`, a `configuration:` line that alone runs past 400 chars, then
+    one line per bundled library's version) — the actual fatal reason ("No
+    such file or directory", "Invalid data found", codec errors, etc.) only
+    shows up after all of that. Truncating from the front (the original bug
+    here) reliably showed nothing but the banner and hid the real error every
+    time; dropping banner/version lines outright (rather than just keeping
+    the last N characters, which can still land mid-version-list on a chunk
+    with unusually verbose stream info) gets straight to what's actually
+    wrong."""
+    lines = [l for l in stderr.strip().splitlines() if not _FFMPEG_BANNER_LINE.match(l)]
+    return "\n".join(lines).strip()[-n:] or stderr.strip()[-n:]
+
+
 def _update_job(job_id: str, step: str, progress: int, detail: str = ""):
     if job_id in jobs:
         jobs[job_id].update(step=step, progress=progress, detail=detail)
@@ -143,7 +163,7 @@ def extract_audio(video_path: str, output_path: str) -> str:
         capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
     )
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio failed: {r.stderr[:400]}")
+        raise RuntimeError(f"ffmpeg audio failed: {_ffmpeg_error_tail(r.stderr)}")
     return output_path
 
 
@@ -157,7 +177,7 @@ def extract_audio_chunk(video_path: str, output_path: str, start_t: float, durat
         capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace"
     )
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio chunk failed: {r.stderr[:400]}")
+        raise RuntimeError(f"ffmpeg audio chunk failed: {_ffmpeg_error_tail(r.stderr)}")
     return output_path
 
 
